@@ -450,11 +450,14 @@ def matches_provider_actor(
     provider_id: str,
     login_or_slug: str,
     *,
+    actor_kind: str = "user",
     user_id: int | None = None,
     app_id: int | None = None,
     provider_row: dict[str, Any] | None = None,
 ) -> bool:
-    """Match a GitHub bot login/app slug using exact configured provider identities (no substring fallback)."""
+    """Match a GitHub user login or app slug strictly for the given actor_kind."""
+    if actor_kind not in ("user", "app"):
+        raise ValueError(f"Invalid actor_kind {actor_kind!r}; expected 'user' or 'app'.")
     actor = (login_or_slug or "").strip().lower()
     configured_logins: set[str] = set()
     configured_user_ids: set[int] = set()
@@ -472,17 +475,22 @@ def matches_provider_actor(
         configured_logins = defaults["actor_logins"]
         configured_slugs = defaults["app_slugs"]
 
-    if app_id is not None and configured_app_ids:
-        return int(app_id) in configured_app_ids and (not configured_slugs or actor in configured_slugs)
-    if user_id is not None and configured_user_ids:
-        return int(user_id) in configured_user_ids and (not configured_logins or actor in configured_logins)
-    if configured_app_ids or configured_user_ids:
-        # Strict ID mode when numeric IDs are registered for this actor type
-        if app_id is not None and configured_slugs:
-            return actor in configured_slugs
-        if user_id is not None and configured_logins:
-            return actor in configured_logins
-    return actor in configured_logins or actor in configured_slugs
+    if actor_kind == "app":
+        if configured_app_ids:
+            return (
+                app_id is not None
+                and int(app_id) in configured_app_ids
+                and (not configured_slugs or actor in configured_slugs)
+            )
+        return actor in configured_slugs
+
+    if configured_user_ids:
+        return (
+            user_id is not None
+            and int(user_id) in configured_user_ids
+            and (not configured_logins or actor in configured_logins)
+        )
+    return actor in configured_logins
 
 
 def trigger_provider_reviews(
@@ -494,6 +502,7 @@ def trigger_provider_reviews(
     """Explicitly trigger or re-trigger reviews on already-open PRs via bot command or GraphQL."""
     token = resolve_github_token()
     conn = connect_ledger(db_path)
+    trusted = get_target_repo(conn, provider_id)
     rows = [
         dict(r)
         for r in conn.execute(
@@ -501,11 +510,28 @@ def trigger_provider_reviews(
             (provider_id,),
         ).fetchall()
     ]
+    verified_repos: set[str] = set()
     triggered: list[dict[str, Any]] = []
     for att in rows:
         if case_filter and att["case_id"] not in case_filter:
             continue
         repo = att["repo_full_name"]
+        if repo not in verified_repos:
+            if trusted is None or trusted.get("repo_full_name") != repo:
+                conn.close()
+                raise RuntimeError(
+                    f"Refusing to trigger reviews on {repo}: repository is not registered as trusted target for {provider_id!r}."
+                )
+            repo_info = github_api("GET", f"/repos/{repo}", token)
+            if repo_info.get("private") is not True:
+                conn.close()
+                raise RuntimeError(f"Refusing to trigger reviews on non-private repository {repo}.")
+            if int(repo_info["id"]) != int(trusted["github_repo_id"]):
+                conn.close()
+                raise RuntimeError(
+                    f"Refusing to trigger reviews on {repo}: live repo id {repo_info['id']} != registered {trusted['github_repo_id']}."
+                )
+            verified_repos.add(repo)
         pr_num = att["pr_number"]
         if provider_id == "copilot":
             pr = github_api("GET", f"/repos/{repo}/pulls/{pr_num}", token)
@@ -628,12 +654,14 @@ def collect_provider_reviews(
             (aid,),
         ).fetchone()[0]
         seq = int(existing_captures) + 1
-        candidate = raw_dir / (f"{safe_base}.json" if seq == 1 else f"{safe_base}_capture{seq:03d}.json")
-        while candidate.exists():
-            seq += 1
-            candidate = raw_dir / f"{safe_base}_capture{seq:03d}.json"
-        with open(candidate, "xb") as fh:
-            fh.write(raw_bytes)
+        while True:
+            candidate = raw_dir / (f"{safe_base}.json" if seq == 1 else f"{safe_base}_capture{seq:03d}.json")
+            try:
+                with open(candidate, "xb") as fh:
+                    fh.write(raw_bytes)
+                break
+            except FileExistsError:
+                seq += 1
         raw_path = candidate
         rel_raw_path = str(raw_path.relative_to(ROOT))
         capture_seq = record_collection_capture(
@@ -669,7 +697,7 @@ def collect_provider_reviews(
             login = user.get("login", "unknown")
             uid = user.get("id")
             if login.lower() in skip_logins or not matches_provider_actor(
-                att["provider_id"], login, user_id=uid, provider_row=prov_row
+                att["provider_id"], login, actor_kind="user", user_id=uid, provider_row=prov_row
             ):
                 continue
             body = (rev.get("body") or "").strip()
@@ -701,7 +729,7 @@ def collect_provider_reviews(
             login = user.get("login", "unknown")
             uid = user.get("id")
             if login.lower() in skip_logins or not matches_provider_actor(
-                att["provider_id"], login, user_id=uid, provider_row=prov_row
+                att["provider_id"], login, actor_kind="user", user_id=uid, provider_row=prov_row
             ):
                 continue
             body = (rc.get("body") or "").strip()
@@ -732,7 +760,7 @@ def collect_provider_reviews(
             login = user.get("login", "unknown")
             uid = user.get("id")
             if login.lower() in skip_logins or not matches_provider_actor(
-                att["provider_id"], login, user_id=uid, provider_row=prov_row
+                att["provider_id"], login, actor_kind="user", user_id=uid, provider_row=prov_row
             ):
                 continue
             body = (ic.get("body") or "").strip()
@@ -764,7 +792,7 @@ def collect_provider_reviews(
             app_slug = (app_obj.get("slug") or "").lower()
             app_id = app_obj.get("id")
             if app_slug in ("github-actions", "") or not matches_provider_actor(
-                att["provider_id"], app_slug, app_id=app_id, provider_row=prov_row
+                att["provider_id"], app_slug, actor_kind="app", app_id=app_id, provider_row=prov_row
             ):
                 continue
             if cr.get("status") != "completed":

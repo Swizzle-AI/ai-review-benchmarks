@@ -22,7 +22,12 @@ from bench.cli import (
     cmd_unpack_raw,
     cmd_verify_cases,
 )
-from bench.github_ops import collect_provider_reviews, matches_provider_actor, provision_provider_batch
+from bench.github_ops import (
+    collect_provider_reviews,
+    matches_provider_actor,
+    provision_provider_batch,
+    trigger_provider_reviews,
+)
 from bench.ledger import (
     anonymize_text,
     compute_provider_scorecard,
@@ -36,10 +41,20 @@ from bench.ledger import (
 from bench.oracle import verify_all_cases
 
 
+_CACHED_ORACLE_RESULTS = None
+
+
+def _get_oracle_results():
+    global _CACHED_ORACLE_RESULTS
+    if _CACHED_ORACLE_RESULTS is None:
+        _CACHED_ORACLE_RESULTS = verify_all_cases(include_held_out=True)
+    return _CACHED_ORACLE_RESULTS
+
+
 class TestGroundTruthOracle(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.results = {r.case_id: r for r in verify_all_cases(include_held_out=True)}
+        cls.results = {r.case_id: r for r in _get_oracle_results()}
 
     def test_all_ten_cases_loaded_and_verified(self) -> None:
         self.assertEqual(sorted(self.results.keys()), ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"])
@@ -227,10 +242,12 @@ class TestLedgerAndScoring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "trace.sqlite"
             md_path = Path(tmp) / "TRACE.md"
-            summary = run_end_to_end_deploy_trace(db_path, md_path)
+            summary = run_end_to_end_deploy_trace(db_path, md_path, oracle_results=_get_oracle_results())
             self.assertEqual(summary["local_smoke_receipt"]["request_id"], "local-smoke")
             self.assertTrue(summary["emulated_deploy_verify_receipt"]["request_id"].startswith("emulated-lambda-"))
             self.assertEqual(summary["emulated_deploy_verify_receipt"]["summary"], {"delivered": 1, "pending": 0})
+            self.assertIn("Removed ai-review-bench", summary["delete_stdout"])
+            self.assertIn("ai-review-bench is absent", summary["idempotent_delete_stdout"])
             self.assertFalse(summary["case_lambda_smoke_matrix"]["03"]["passed"])
             self.assertFalse(summary["case_lambda_smoke_matrix"]["06"]["passed"])
             self.assertFalse(summary["case_lambda_smoke_matrix"]["08"]["passed"])
@@ -267,22 +284,27 @@ class TestLedgerAndScoring(unittest.TestCase):
                     materialize_app(Path(tmp), case_id=None, strict=True)
 
     def test_matches_provider_actor_uses_exact_identities_and_custom_provider(self) -> None:
-        self.assertFalse(matches_provider_actor("unknown-bot", "unknown-bot[bot]"))
-        self.assertFalse(matches_provider_actor("", "prooflinedev[bot]"))
-        self.assertFalse(matches_provider_actor("coderabbit", "not-coderabbitai[bot]"))
-        self.assertTrue(matches_provider_actor("proofline", "prooflinedev[bot]"))
-        self.assertTrue(matches_provider_actor("coderabbit", "coderabbitai[bot]"))
-        self.assertTrue(matches_provider_actor("sourcery", "sourcery-ai[bot]"))
+        self.assertFalse(matches_provider_actor("unknown-bot", "unknown-bot[bot]", actor_kind="user"))
+        self.assertFalse(matches_provider_actor("", "prooflinedev[bot]", actor_kind="user"))
+        self.assertFalse(matches_provider_actor("coderabbit", "not-coderabbitai[bot]", actor_kind="user"))
+        self.assertTrue(matches_provider_actor("proofline", "prooflinedev[bot]", actor_kind="user"))
+        # Actor kind separation: app slug must not match user context and vice versa
+        self.assertFalse(matches_provider_actor("proofline", "prooflinedev", actor_kind="user"))
+        self.assertFalse(matches_provider_actor("proofline", "prooflinedev[bot]", actor_kind="app"))
+        self.assertTrue(matches_provider_actor("proofline", "prooflinedev", actor_kind="app"))
         custom_row = {
             "actor_logins": json.dumps(["qodo-merge[bot]"]),
             "actor_user_ids": json.dumps([4242]),
             "app_slugs": json.dumps(["qodo-merge"]),
             "app_ids": json.dumps([9900]),
         }
-        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge[bot]", user_id=4242, provider_row=custom_row))
-        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge[bot]", user_id=9999, provider_row=custom_row))
-        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge", app_id=9900, provider_row=custom_row))
-        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge", app_id=1111, provider_row=custom_row))
+        # Strict ID mode: when numeric IDs are registered, missing IDs (None) must fail
+        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge[bot]", actor_kind="user", user_id=4242, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge[bot]", actor_kind="user", user_id=None, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge[bot]", actor_kind="user", user_id=9999, provider_row=custom_row))
+        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge", actor_kind="app", app_id=9900, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge", actor_kind="app", app_id=None, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge", actor_kind="app", app_id=1111, provider_row=custom_row))
 
     def test_scorecard_withholds_ungraded_attempts_and_excludes_env_partial_from_precision_numerator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,6 +647,68 @@ class TestLedgerAndScoring(unittest.TestCase):
         incomplete_entry = _compute_non_interference_entry(missing_cb, "01", "code_only")
         self.assertEqual(incomplete_entry["ordering_status"], "incomplete_timestamps")
         self.assertIsNone(incomplete_entry["buffer_seconds"])
+
+    def test_trigger_provider_reviews_requires_registered_private_repo_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "trig.sqlite"
+            conn = connect_ledger(db_path)
+            register_provider(conn, "coderabbit", "CodeRabbit", "github_app", "free", "$0", "isolated")
+            upsert_attempt(
+                conn, provider_id="coderabbit", case_id="01", condition="code_only", repeat_index=1,
+                repo_full_name="Swizzle-AI/arb-target-coderabbit", pr_number=1, base_sha="a", head_sha="b",
+                trigger_kind="auto", terminal_status="completed",
+            )
+            conn.close()
+
+            # Unregistered repo fails before making any trigger writes
+            with (
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok"),
+                mock.patch("bench.github_ops.github_api") as m_api,
+            ):
+                with self.assertRaises(RuntimeError) as ctx1:
+                    trigger_provider_reviews(db_path=db_path, provider_id="coderabbit")
+                self.assertIn("not registered as trusted target", str(ctx1.exception))
+                m_api.assert_not_called()
+
+            # Registered repo whose live ID or visibility changed fails before trigger writes
+            conn = connect_ledger(db_path)
+            register_target_repo(conn, "coderabbit", "Swizzle-AI/arb-target-coderabbit", 555)
+            conn.close()
+            with (
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok"),
+                mock.patch("bench.github_ops.github_api", return_value={"id": 999, "private": True}),
+            ):
+                with self.assertRaises(RuntimeError) as ctx2:
+                    trigger_provider_reviews(db_path=db_path, provider_id="coderabbit")
+                self.assertIn("live repo id 999 != registered 555", str(ctx2.exception))
+
+    def test_collect_retries_filename_on_file_exists_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_dir = tmp_dir / "results" / "raw"
+            raw_dir.mkdir(parents=True)
+            db_path = tmp_dir / "results" / "race.sqlite"
+            conn = connect_ledger(db_path)
+            register_provider(conn, "proofline", "Proofline", "github_app", "free", "$0", "isolated")
+            upsert_attempt(
+                conn, provider_id="proofline", case_id="01", condition="code_only", repeat_index=1,
+                repo_full_name="Swizzle-AI/arb-target-proofline", pr_number=2,
+                base_sha="a" * 40, head_sha="b" * 40, trigger_kind="auto", terminal_status="pending_review",
+            )
+            conn.close()
+            # Pre-create the first filename to simulate another collector winning the race
+            (raw_dir / "proofline_01_code_only_r1.json").write_text("{}", encoding="utf-8")
+
+            with (
+                mock.patch("bench.github_ops.ROOT", tmp_dir),
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok"),
+                mock.patch("bench.github_ops.github_api_paginated", return_value=[]),
+                mock.patch("bench.github_ops.github_api", return_value={"check_runs": []}),
+                mock.patch("bench.github_ops.shutil.which", return_value=None),
+            ):
+                summary = collect_provider_reviews(db_path=db_path, provider_id="proofline")
+            self.assertEqual(len(summary), 1)
+            self.assertTrue((raw_dir / "proofline_01_code_only_r1_capture002.json").exists())
 
 
 if __name__ == "__main__":

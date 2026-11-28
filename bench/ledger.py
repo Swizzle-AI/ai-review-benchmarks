@@ -142,9 +142,14 @@ def connect_ledger(db_path: Path) -> sqlite3.Connection:
     with conn:
         conn.executescript(SCHEMA_SQL)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(providers)").fetchall()}
-        for col_name in ("actor_logins", "actor_user_ids", "app_slugs", "app_ids"):
-            if col_name not in cols:
-                conn.execute(f"ALTER TABLE providers ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'")
+        if "actor_logins" not in cols:
+            conn.execute("ALTER TABLE providers ADD COLUMN actor_logins TEXT NOT NULL DEFAULT '[]'")
+        if "actor_user_ids" not in cols:
+            conn.execute("ALTER TABLE providers ADD COLUMN actor_user_ids TEXT NOT NULL DEFAULT '[]'")
+        if "app_slugs" not in cols:
+            conn.execute("ALTER TABLE providers ADD COLUMN app_slugs TEXT NOT NULL DEFAULT '[]'")
+        if "app_ids" not in cols:
+            conn.execute("ALTER TABLE providers ADD COLUMN app_ids TEXT NOT NULL DEFAULT '[]'")
     return conn
 
 

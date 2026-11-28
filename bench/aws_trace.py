@@ -141,7 +141,12 @@ class LocalAwsEmulator:
         raise ValueError(f"Unsupported emulated AWS CLI command: {args}")
 
 
-def run_end_to_end_deploy_trace(db_path: Path, out_md: Path) -> dict[str, Any]:
+def run_end_to_end_deploy_trace(
+    db_path: Path,
+    out_md: Path,
+    *,
+    oracle_results: list[Any] | None = None,
+) -> dict[str, Any]:
     """Execute unmodified aws/deploy.py package -> smoke -> deploy -> verify -> delete and log receipts."""
     deploy_mod = _load_aws_deploy_module()
     commit = deploy_mod.revision()
@@ -180,10 +185,14 @@ def run_end_to_end_deploy_trace(db_path: Path, out_md: Path) -> dict[str, Any]:
             delete_buf = io.StringIO()
             with redirect_stdout(delete_buf):
                 deploy_mod.delete(verify_args)
+            if "ai-review-bench" in emulator.stacks or "Removed ai-review-bench" not in delete_buf.getvalue():
+                raise RuntimeError(f"Expected first delete to remove stack; stdout={delete_buf.getvalue()!r}")
 
             delete_again_buf = io.StringIO()
             with redirect_stdout(delete_again_buf):
                 deploy_mod.delete(verify_args)
+            if "ai-review-bench is absent" not in delete_again_buf.getvalue():
+                raise RuntimeError(f"Expected second delete to take absent-stack path; stdout={delete_again_buf.getvalue()!r}")
 
         deploy_stdout = deploy_buf.getvalue().strip()
         delete_stdout = delete_buf.getvalue().strip()
@@ -232,7 +241,7 @@ def run_end_to_end_deploy_trace(db_path: Path, out_md: Path) -> dict[str, Any]:
         )
     conn.close()
 
-    oracle_results = verify_all_cases(include_held_out=True)
+    oracle_results = oracle_results if oracle_results is not None else verify_all_cases(include_held_out=True)
     trace_summary = {
         "template_bytes": template_bytes,
         "cloudformation_limit_bytes": 51200,

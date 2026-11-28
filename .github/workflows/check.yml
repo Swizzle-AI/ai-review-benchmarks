@@ -26,7 +26,8 @@ jobs:
         run: |
           test -d bench
           test -d tests
-          git cat-file -e 9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a^{commit}
+          if ! git cat-file -e "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 https://github.com/prooflinedev/ai-review-benchmarks.git pilot/base
+          fi
+          git cat-file -e "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a^{commit}"
           python3 -c "import sys, unittest; suite = unittest.defaultTestLoader.loadTestsFromName('tests.test_benchmark_suite'); assert suite.countTestCases() > 0, 'No tests collected'; res = unittest.TextTestRunner(verbosity=2).run(suite); executed = res.testsRun - len(res.skipped); sys.exit(0 if res.wasSuccessful() and executed > 0 and len(res.skipped) == 0 else 1)"
-          python3 -m bench verify-cases --output-json "$RUNNER_TEMP/oracle_ground_truth.json" --output-md "$RUNNER_TEMP/ORACLE_GROUND_TRUTH.md"
-          python3 -m bench aws-trace --db "$RUNNER_TEMP/trace_bench.sqlite" --output-md "$RUNNER_TEMP/DEPLOYMENT_EVIDENCE_TRACE.md"
