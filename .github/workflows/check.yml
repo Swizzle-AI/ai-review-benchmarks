@@ -1,4 +1,4 @@
-name: Check the sample application
+name: Check the sample application and benchmark suite
 on:
   pull_request:
     branches: [main]
@@ -17,7 +17,17 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Package the commit and smoke-test its Lambda handler
         run: |
           python3 aws/deploy.py package --output "$RUNNER_TEMP/report-stack.json"
           python3 aws/deploy.py smoke --template "$RUNNER_TEMP/report-stack.json"
+      - name: Run benchmark ground-truth oracle, site simulator, and deployment trace tests
+        run: |
+          test -d bench
+          test -d tests
+          if ! git cat-file -e "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 https://github.com/prooflinedev/ai-review-benchmarks.git pilot/base
+          fi
+          git cat-file -e "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a^{commit}"
+          python3 -c "import sys, unittest; suite = unittest.defaultTestLoader.loadTestsFromName('tests.test_benchmark_suite'); assert suite.countTestCases() > 0, 'No tests collected'; res = unittest.TextTestRunner(verbosity=2).run(suite); executed = res.testsRun - len(res.skipped); sys.exit(0 if res.wasSuccessful() and executed > 0 and len(res.skipped) == 0 else 1)"
