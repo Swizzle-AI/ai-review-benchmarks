@@ -21,23 +21,24 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
 import urllib.error
 import urllib.request
 
-from bench.cases import ROOT, CaseSpec, apply_unified_patch, load_cases, materialize_app
+from bench.cases import PILOT_BASE_SHA, ROOT, CaseSpec, apply_unified_patch, load_cases, materialize_app
 from bench.ledger import (
     connect_ledger,
     create_or_update_claim,
+    get_target_repo,
     ingest_raw_comment,
     make_attempt_id,
+    record_collection_capture,
+    register_target_repo,
     upsert_attempt,
 )
-
-
-PILOT_BASE_SHA = "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a"
 
 
 def resolve_github_token() -> str:
@@ -143,18 +144,18 @@ def github_api_paginated(path: str, token: str) -> list[Any]:
     return items
 
 
-def ensure_private_repo(org: str, repo_name: str, token: str, description: str) -> dict[str, Any]:
+def ensure_private_repo(org: str, repo_name: str, token: str, description: str) -> tuple[dict[str, Any], bool]:
     try:
         repo_info = github_api("GET", f"/repos/{org}/{repo_name}", token)
         if not repo_info.get("private", False):
             raise RuntimeError(f"Refusing to provision benchmark target into non-private repository {org}/{repo_name}.")
-        return repo_info
+        return repo_info, False
     except RuntimeError as err:
         if "(404)" not in str(err):
             raise
     me = github_api("GET", "/user", token).get("login", "")
     endpoint = "/user/repos" if me.lower() == org.lower() else f"/orgs/{org}/repos"
-    return github_api(
+    created = github_api(
         "POST",
         endpoint,
         token,
@@ -168,6 +169,7 @@ def ensure_private_repo(org: str, repo_name: str, token: str, description: str) 
             "auto_init": False,
         },
     )
+    return created, True
 
 
 def build_pr_body(spec: CaseSpec, condition: str) -> str:
@@ -210,10 +212,20 @@ def provision_provider_batch(
                 continue
             aid = make_attempt_id(provider_id, cid, cond, repeat_index)
             if resume:
-                row = conn.execute("SELECT pr_number, terminal_status FROM attempts WHERE attempt_id = ?", (aid,)).fetchone()
-                if row and row["pr_number"] is not None and row["terminal_status"] != "unattempted":
-                    print(f"[resume] Skipping already-provisioned {aid} (PR #{row['pr_number']}, status={row['terminal_status']})")
-                    continue
+                row = conn.execute(
+                    "SELECT repo_full_name, pr_number, terminal_status FROM attempts WHERE attempt_id = ?",
+                    (aid,),
+                ).fetchone()
+                if row:
+                    if row["repo_full_name"] != full_repo:
+                        conn.close()
+                        raise RuntimeError(
+                            f"Attempt {aid} already exists for {row['repo_full_name']}, not {full_repo}; "
+                            "use a separate ledger database (--db) for a different target repository."
+                        )
+                    if row["pr_number"] is not None and row["terminal_status"] != "unattempted":
+                        print(f"[resume] Skipping already-provisioned {aid} (PR #{row['pr_number']}, status={row['terminal_status']})")
+                        continue
             planned.append((spec, cond))
 
     if dry_run:
@@ -231,12 +243,24 @@ def provision_provider_batch(
         ]
 
     token = resolve_github_token()
-    ensure_private_repo(
+    repo_info, created_repo = ensure_private_repo(
         org,
         target_repo,
         token,
         f"Isolated pilot/base target repository for AI Review Benchmarks ({provider_id})",
     )
+    repo_id = int(repo_info["id"])
+    if created_repo:
+        register_target_repo(conn, provider_id, full_repo, repo_id)
+    else:
+        trusted = get_target_repo(conn, provider_id)
+        if trusted is None or int(trusted["github_repo_id"]) != repo_id:
+            conn.close()
+            raise RuntimeError(
+                f"Refusing to write to existing repository {full_repo} (id={repo_id}) because it is not "
+                f"registered as the trusted target for provider {provider_id!r}; register its ID explicitly via "
+                f"'python -m bench register-target-repo --provider {provider_id} --repo {full_repo} --github-repo-id {repo_id}'."
+            )
 
     provisioned: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -268,7 +292,7 @@ def provision_provider_batch(
             return res.stdout.strip()
 
         # Materialize clean pilot/base (ONLY README.md, console.py, reports.py, migrations/001_initial.sql)
-        materialize_app(work, case_id=None)
+        materialize_app(work, case_id=None, strict=True)
         (work / "README.md").write_text((ROOT / "docs" / "report-service.md").read_text(encoding="utf-8"), encoding="utf-8")
         run_git("init", "-b", "main")
         run_git("remote", "add", "origin", remote_url)
@@ -322,7 +346,32 @@ def provision_provider_batch(
             run_git("add", "-A")
             run_git("commit", "-m", spec.title)
             head_sha = run_git("rev-parse", "HEAD")
-            run_git("push", "-u", "origin", branch, "--force")
+
+            remote_branch_sha: str | None = None
+            try:
+                bref = github_api("GET", f"/repos/{full_repo}/git/ref/heads/{branch}", token)
+                remote_branch_sha = (bref.get("object") or {}).get("sha")
+            except RuntimeError as err:
+                if "(404)" not in str(err) and "(409)" not in str(err):
+                    raise
+
+            if remote_branch_sha is None:
+                run_git("push", "-u", "origin", branch)
+            elif remote_branch_sha == head_sha:
+                pass
+            else:
+                aid_check = make_attempt_id(provider_id, spec.case_id, cond, repeat_index)
+                prev_att = conn.execute(
+                    "SELECT head_sha FROM attempts WHERE attempt_id = ? AND repo_full_name = ?",
+                    (aid_check, full_repo),
+                ).fetchone()
+                if prev_att and prev_att["head_sha"] == remote_branch_sha:
+                    run_git("push", "-u", "origin", branch, f"--force-with-lease=refs/heads/{branch}:{remote_branch_sha}")
+                else:
+                    conn.close()
+                    raise RuntimeError(
+                        f"Refusing to overwrite unexpected existing branch {branch} ({remote_branch_sha}) on {full_repo}."
+                    )
 
             pr_title = spec.title if cond == "code_only" else f"{spec.title} [with deployment snapshot]"
             pr_body = build_pr_body(spec, cond)
@@ -387,22 +436,53 @@ PROVIDER_TRIGGER_COMMENTS: dict[str, str] = {
     "greptile": "@greptileai",
 }
 
-PROVIDER_BOT_TOKENS: dict[str, tuple[str, ...]] = {
-    "proofline": ("proofline",),
-    "coderabbit": ("coderabbit",),
-    "gemini-code-assist": ("gemini-code-assist", "gemini"),
-    "copilot": ("copilot-pull-request-reviewer", "copilot"),
-    "sourcery": ("sourcery",),
-    "greptile": ("greptile",),
+DEFAULT_PROVIDER_IDENTITIES: dict[str, dict[str, set[str]]] = {
+    "proofline": {"actor_logins": {"prooflinedev[bot]", "proofline[bot]"}, "app_slugs": {"prooflinedev"}},
+    "coderabbit": {"actor_logins": {"coderabbitai[bot]"}, "app_slugs": {"coderabbitai"}},
+    "gemini-code-assist": {"actor_logins": {"gemini-code-assist[bot]"}, "app_slugs": {"gemini-code-assist"}},
+    "copilot": {"actor_logins": {"copilot-pull-request-reviewer[bot]"}, "app_slugs": {"copilot-pull-request-reviewer"}},
+    "sourcery": {"actor_logins": {"sourcery-ai[bot]"}, "app_slugs": {"sourcery-ai"}},
+    "greptile": {"actor_logins": {"greptile-apps[bot]"}, "app_slugs": {"greptile-apps"}},
 }
 
 
-def matches_provider_actor(provider_id: str, login_or_slug: str) -> bool:
-    actor = (login_or_slug or "").lower()
-    tokens = PROVIDER_BOT_TOKENS.get(provider_id)
-    if not tokens:
-        return False
-    return any(tok in actor for tok in tokens)
+def matches_provider_actor(
+    provider_id: str,
+    login_or_slug: str,
+    *,
+    user_id: int | None = None,
+    app_id: int | None = None,
+    provider_row: dict[str, Any] | None = None,
+) -> bool:
+    """Match a GitHub bot login/app slug using exact configured provider identities (no substring fallback)."""
+    actor = (login_or_slug or "").strip().lower()
+    configured_logins: set[str] = set()
+    configured_user_ids: set[int] = set()
+    configured_slugs: set[str] = set()
+    configured_app_ids: set[int] = set()
+    if provider_row:
+        configured_logins = {x.lower() for x in json.loads(provider_row.get("actor_logins") or "[]")}
+        configured_user_ids = {int(x) for x in json.loads(provider_row.get("actor_user_ids") or "[]")}
+        configured_slugs = {x.lower() for x in json.loads(provider_row.get("app_slugs") or "[]")}
+        configured_app_ids = {int(x) for x in json.loads(provider_row.get("app_ids") or "[]")}
+    if not (configured_logins or configured_user_ids or configured_slugs or configured_app_ids):
+        defaults = DEFAULT_PROVIDER_IDENTITIES.get(provider_id)
+        if not defaults:
+            return False
+        configured_logins = defaults["actor_logins"]
+        configured_slugs = defaults["app_slugs"]
+
+    if app_id is not None and configured_app_ids:
+        return int(app_id) in configured_app_ids and (not configured_slugs or actor in configured_slugs)
+    if user_id is not None and configured_user_ids:
+        return int(user_id) in configured_user_ids and (not configured_logins or actor in configured_logins)
+    if configured_app_ids or configured_user_ids:
+        # Strict ID mode when numeric IDs are registered for this actor type
+        if app_id is not None and configured_slugs:
+            return actor in configured_slugs
+        if user_id is not None and configured_logins:
+            return actor in configured_logins
+    return actor in configured_logins or actor in configured_slugs
 
 
 def trigger_provider_reviews(
@@ -473,6 +553,10 @@ def collect_provider_reviews(
         params.append(provider_id)
     rows = [dict(r) for r in conn.execute(query, params).fetchall()]
 
+    provider_rows = {
+        r["provider_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM providers").fetchall()
+    }
     collected_summary: list[dict[str, Any]] = []
     raw_dir = ROOT / "results" / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -482,6 +566,7 @@ def collect_provider_reviews(
         repo = att["repo_full_name"]
         pr_num = att["pr_number"]
         head_sha = att["head_sha"]
+        prov_row = provider_rows.get(att["provider_id"])
 
         try:
             reviews = github_api_paginated(f"/repos/{repo}/pulls/{pr_num}/reviews", token)
@@ -494,43 +579,70 @@ def collect_provider_reviews(
             continue
 
         proofline_cli_result = None
+        proofline_cli_error = None
         if (
             att["provider_id"] == "proofline"
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
             and shutil.which("proofline") is not None
         ):
-            pl_proc = subprocess.run(
-                ["proofline", "findings", "--repo", repo, "--pr", str(int(pr_num)), "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-            raw_pl = (pl_proc.stdout or "").strip()
-            if raw_pl.startswith("{"):
-                try:
-                    proofline_cli_result = json.loads(raw_pl)
-                except json.JSONDecodeError:
-                    proofline_cli_result = None
+            try:
+                pl_proc = subprocess.run(
+                    ["proofline", "findings", "--repo", repo, "--pr", str(int(pr_num)), "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                raw_pl = (pl_proc.stdout or "").strip()
+                if raw_pl.startswith("{"):
+                    try:
+                        proofline_cli_result = json.loads(raw_pl)
+                    except json.JSONDecodeError:
+                        proofline_cli_result = None
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                proofline_cli_error = f"{type(exc).__name__}: {exc}"
+                print(f"[warn] Optional proofline CLI enrichment failed for {aid}: {proofline_cli_error}", file=sys.stderr)
 
-        bundle = {
+        collected_at = datetime.now(timezone.utc).isoformat()
+        bundle: dict[str, Any] = {
             "attempt_id": aid,
             "repo_full_name": repo,
             "pr_number": pr_num,
             "base_sha": att["base_sha"],
             "head_sha": head_sha,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "collected_at": collected_at,
             "reviews": reviews,
             "review_comments": review_comments,
             "issue_comments": issue_comments,
             "check_runs": check_runs,
             "proofline_cli_result": proofline_cli_result,
         }
+        if proofline_cli_error is not None:
+            bundle["proofline_cli_error"] = proofline_cli_error
         raw_bytes = json.dumps(bundle, indent=2, sort_keys=True).encode("utf-8")
         raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        safe_name = aid.replace(":", "_") + ".json"
-        raw_path = raw_dir / safe_name
-        raw_path.write_bytes(raw_bytes)
+
+        safe_base = aid.replace(":", "_")
+        existing_captures = conn.execute(
+            "SELECT count(*) FROM collection_captures WHERE attempt_id = ?",
+            (aid,),
+        ).fetchone()[0]
+        seq = int(existing_captures) + 1
+        candidate = raw_dir / (f"{safe_base}.json" if seq == 1 else f"{safe_base}_capture{seq:03d}.json")
+        while candidate.exists():
+            seq += 1
+            candidate = raw_dir / f"{safe_base}_capture{seq:03d}.json"
+        with open(candidate, "xb") as fh:
+            fh.write(raw_bytes)
+        raw_path = candidate
+        rel_raw_path = str(raw_path.relative_to(ROOT))
+        capture_seq = record_collection_capture(
+            conn,
+            attempt_id=aid,
+            collected_at=collected_at,
+            raw_payload_path=rel_raw_path,
+            raw_payload_sha256=raw_sha256,
+        )
 
         timestamps: list[str] = []
         new_comments = 0
@@ -553,8 +665,12 @@ def collect_provider_reviews(
             rev_commit = rev.get("commit_id")
             if rev_commit and rev_commit != head_sha:
                 continue
-            login = (rev.get("user") or {}).get("login", "unknown")
-            if login.lower() in skip_logins or not matches_provider_actor(att["provider_id"], login):
+            user = rev.get("user") or {}
+            login = user.get("login", "unknown")
+            uid = user.get("id")
+            if login.lower() in skip_logins or not matches_provider_actor(
+                att["provider_id"], login, user_id=uid, provider_row=prov_row
+            ):
                 continue
             body = (rev.get("body") or "").strip()
             ts = rev.get("submitted_at") or datetime.now(timezone.utc).isoformat()
@@ -581,8 +697,12 @@ def collect_provider_reviews(
 
         # Ingest inline diff review comments
         for rc in review_comments:
-            login = (rc.get("user") or {}).get("login", "unknown")
-            if login.lower() in skip_logins or not matches_provider_actor(att["provider_id"], login):
+            user = rc.get("user") or {}
+            login = user.get("login", "unknown")
+            uid = user.get("id")
+            if login.lower() in skip_logins or not matches_provider_actor(
+                att["provider_id"], login, user_id=uid, provider_row=prov_row
+            ):
                 continue
             body = (rc.get("body") or "").strip()
             ts = rc.get("created_at") or datetime.now(timezone.utc).isoformat()
@@ -608,8 +728,12 @@ def collect_provider_reviews(
 
         # Ingest PR issue comments
         for ic in issue_comments:
-            login = (ic.get("user") or {}).get("login", "unknown")
-            if login.lower() in skip_logins or not matches_provider_actor(att["provider_id"], login):
+            user = ic.get("user") or {}
+            login = user.get("login", "unknown")
+            uid = user.get("id")
+            if login.lower() in skip_logins or not matches_provider_actor(
+                att["provider_id"], login, user_id=uid, provider_row=prov_row
+            ):
                 continue
             body = (ic.get("body") or "").strip()
             ts = ic.get("created_at") or datetime.now(timezone.utc).isoformat()
@@ -618,6 +742,8 @@ def collect_provider_reviews(
                 continue
             if any(q in body.lower() for q in QUOTA_EXHAUSTED_PHRASES):
                 quota_hit = True
+            else:
+                substantive_count += 1
             cuid = f"issue:{aid}:{ic['id']}"
             if ingest_raw_comment(
                 conn,
@@ -634,8 +760,12 @@ def collect_provider_reviews(
 
         # Ingest completed check-run summaries from non-GitHub-Actions reviewer apps
         for cr in check_runs:
-            app_slug = ((cr.get("app") or {}).get("slug") or "").lower()
-            if app_slug in ("github-actions", "") or not matches_provider_actor(att["provider_id"], app_slug):
+            app_obj = cr.get("app") or {}
+            app_slug = (app_obj.get("slug") or "").lower()
+            app_id = app_obj.get("id")
+            if app_slug in ("github-actions", "") or not matches_provider_actor(
+                att["provider_id"], app_slug, app_id=app_id, provider_row=prov_row
+            ):
                 continue
             if cr.get("status") != "completed":
                 continue
@@ -740,7 +870,7 @@ def collect_provider_reviews(
             opened_at=att.get("opened_at"),
             first_response_at=first_ts,
             completed_at=last_ts,
-            raw_payload_path=str(raw_path.relative_to(ROOT)),
+            raw_payload_path=rel_raw_path,
             raw_payload_sha256=raw_sha256,
             notes=att.get("notes"),
         )
@@ -748,6 +878,7 @@ def collect_provider_reviews(
             {
                 "attempt_id": aid,
                 "pr_number": pr_num,
+                "capture_seq": capture_seq,
                 "terminal_status": term_status,
                 "unique_comments": total_stored,
                 "new_comments": new_comments,

@@ -260,7 +260,7 @@ def run_end_to_end_deploy_trace(db_path: Path, out_md: Path) -> dict[str, Any]:
         "## 1. Packaged Revision & Cold-Start Lambda Verification Receipts",
         "",
         f"- **Packaged Git Commit (`SOURCE_COMMIT`):** `{smoke_receipt['commit']}`",
-        f"- **Generated Inline CloudFormation JSON Template (`review-bench-stack.json`):** `{template_bytes:,} bytes` (within CloudFormation's `51,200-byte` `ZipFile` limit enforced at `aws/deploy.py:49`)",
+        f"- **Generated Inline CloudFormation JSON Template (`review-bench-stack.json`):** `{template_bytes:,} bytes` (within CloudFormation's `51,200-byte` inline template-body limit enforced at `aws/deploy.py:49`)",
         "- **Official `aws/deploy.py smoke` Receipt (`index.py:handler` in isolated `python -I` subprocess against `:memory:` SQLite, `request_id: local-smoke`):**",
         "```json",
         json.dumps(smoke_receipt, indent=2),

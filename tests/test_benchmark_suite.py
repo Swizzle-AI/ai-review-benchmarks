@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
 from bench.aws_trace import run_end_to_end_deploy_trace
-from bench.cases import apply_unified_patch, load_cases, materialize_app
-from bench.cli import cmd_export_blind, cmd_pack_raw, cmd_unpack_raw
-from bench.github_ops import matches_provider_actor, provision_provider_batch
+from bench.cases import CaseSpec, PILOT_BASE_BLOB_SHAS, apply_unified_patch, load_cases, materialize_app
+from bench.cli import (
+    _compute_non_interference_entry,
+    cmd_export_blind,
+    cmd_pack_raw,
+    cmd_report,
+    cmd_unpack_raw,
+    cmd_verify_cases,
+)
+from bench.github_ops import collect_provider_reviews, matches_provider_actor, provision_provider_batch
 from bench.ledger import (
     anonymize_text,
     compute_provider_scorecard,
@@ -23,6 +30,7 @@ from bench.ledger import (
     create_or_update_claim,
     ingest_raw_comment,
     register_provider,
+    register_target_repo,
     upsert_attempt,
 )
 from bench.oracle import verify_all_cases
@@ -245,19 +253,36 @@ class TestLedgerAndScoring(unittest.TestCase):
     def test_materialize_app_uses_pinned_pilot_base_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
-            materialize_app(dest, case_id=None)
+            materialize_app(dest, case_id=None, strict=True)
             reports_txt = (dest / "reports.py").read_text(encoding="utf-8")
             self.assertIn("DELIVERY_QUEUE", reports_txt)
             self.assertIn("EXPORT_BATCH_SIZE = 25", reports_txt)
-            self.assertTrue((dest / "migrations" / "001_initial.sql").exists())
+            self.assertEqual(sorted(PILOT_BASE_BLOB_SHAS.keys()), ["console.py", "migrations/001_initial.sql", "reports.py"])
             self.assertFalse((dest / "migrations" / "002_retire_format.sql").exists())
 
-    def test_matches_provider_actor_rejects_unmapped_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_proc = subprocess.CompletedProcess(args=["git"], returncode=128, stdout="", stderr="fatal: missing object")
+            with mock.patch("bench.cases.subprocess.run", return_value=bad_proc):
+                with self.assertRaises(RuntimeError):
+                    materialize_app(Path(tmp), case_id=None, strict=True)
+
+    def test_matches_provider_actor_uses_exact_identities_and_custom_provider(self) -> None:
         self.assertFalse(matches_provider_actor("unknown-bot", "unknown-bot[bot]"))
-        self.assertFalse(matches_provider_actor("", "proofline[bot]"))
+        self.assertFalse(matches_provider_actor("", "prooflinedev[bot]"))
+        self.assertFalse(matches_provider_actor("coderabbit", "not-coderabbitai[bot]"))
         self.assertTrue(matches_provider_actor("proofline", "prooflinedev[bot]"))
         self.assertTrue(matches_provider_actor("coderabbit", "coderabbitai[bot]"))
         self.assertTrue(matches_provider_actor("sourcery", "sourcery-ai[bot]"))
+        custom_row = {
+            "actor_logins": json.dumps(["qodo-merge[bot]"]),
+            "actor_user_ids": json.dumps([4242]),
+            "app_slugs": json.dumps(["qodo-merge"]),
+            "app_ids": json.dumps([9900]),
+        }
+        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge[bot]", user_id=4242, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge[bot]", user_id=9999, provider_row=custom_row))
+        self.assertTrue(matches_provider_actor("qodo-merge", "qodo-merge", app_id=9900, provider_row=custom_row))
+        self.assertFalse(matches_provider_actor("qodo-merge", "qodo-merge", app_id=1111, provider_row=custom_row))
 
     def test_scorecard_withholds_ungraded_attempts_and_excludes_env_partial_from_precision_numerator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,11 +381,14 @@ class TestLedgerAndScoring(unittest.TestCase):
     def test_provision_refuses_divergent_main_without_allow_reset_main(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "prov.sqlite"
-            connect_ledger(db_path).close()
+            conn = connect_ledger(db_path)
+            register_provider(conn, "test", "Test", "github_app", "free", "$0", "isolated")
+            register_target_repo(conn, "test", "Swizzle-AI/arb-target-test", 999)
+            conn.close()
 
             def fake_api(method: str, path: str, token: str, payload=None):
                 if path == "/repos/Swizzle-AI/arb-target-test":
-                    return {"private": True}
+                    return {"id": 999, "private": True}
                 if path == "/repos/Swizzle-AI/arb-target-test/git/ref/heads/main":
                     return {"object": {"sha": "deadbeef" * 5}}
                 if path.startswith("/repos/Swizzle-AI/arb-target-test/git/commits/"):
@@ -382,6 +410,90 @@ class TestLedgerAndScoring(unittest.TestCase):
                         allow_reset_main=False,
                     )
                 self.assertIn("divergent main branch", str(ctx.exception))
+
+    def test_provision_refuses_unregistered_repo_and_cross_repo_resume_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "guard.sqlite"
+            conn = connect_ledger(db_path)
+            register_provider(conn, "test", "Test", "github_app", "free", "$0", "isolated")
+            upsert_attempt(
+                conn, provider_id="test", case_id="01", condition="code_only", repeat_index=1,
+                repo_full_name="Swizzle-AI/other-repo", pr_number=1, base_sha="a", head_sha="b",
+                trigger_kind="auto", terminal_status="completed",
+            )
+            conn.close()
+
+            # Cross-repository resume collision raises before hitting GitHub API
+            with self.assertRaises(RuntimeError) as ctx_resume:
+                provision_provider_batch(
+                    db_path=db_path, org="Swizzle-AI", provider_id="test",
+                    repo_name="arb-target-test", conditions=["code_only"], case_filter=["01"],
+                )
+            self.assertIn("use a separate ledger", str(ctx_resume.exception))
+
+            # Unregistered existing private repository is rejected even with allow_reset_main=True
+            with (
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok-test"),
+                mock.patch("bench.github_ops.github_api", return_value={"id": 888, "private": True}),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_unreg:
+                    provision_provider_batch(
+                        db_path=db_path, org="Swizzle-AI", provider_id="test",
+                        repo_name="arb-target-test", conditions=["code_only"], case_filter=["02"],
+                        allow_reset_main=True,
+                    )
+                self.assertIn("not registered as the trusted target", str(ctx_unreg.exception))
+
+    def test_collect_creates_immutable_versioned_captures_and_handles_proofline_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "results" / "raw").mkdir(parents=True)
+            db_path = tmp_dir / "results" / "collect.sqlite"
+            conn = connect_ledger(db_path)
+            register_provider(conn, "proofline", "Proofline", "github_app", "free", "$0", "isolated")
+            upsert_attempt(
+                conn, provider_id="proofline", case_id="01", condition="code_only", repeat_index=1,
+                repo_full_name="Swizzle-AI/arb-target-proofline", pr_number=2,
+                base_sha="a" * 40, head_sha="b" * 40, trigger_kind="auto", terminal_status="pending_review",
+            )
+            conn.close()
+
+            def fake_paginated(path: str, token: str):
+                if path.endswith("/issues/2/comments"):
+                    return [{
+                        "id": 501,
+                        "user": {"login": "prooflinedev[bot]", "id": 1001},
+                        "created_at": "2026-11-28T01:00:00Z",
+                        "body": "Scheduled report pagination drops tied-timestamp rows.",
+                        "html_url": "https://github.com/Swizzle-AI/arb-target-proofline/pull/2#issuecomment-501",
+                    }]
+                return []
+
+            fake_check_runs = {"check_runs": [{"id": 77, "app": {"slug": "prooflinedev"}, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-11-28T01:01:00Z", "output": {"title": "Cancelled"}}]}
+            with (
+                mock.patch("bench.github_ops.ROOT", tmp_dir),
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok"),
+                mock.patch("bench.github_ops.github_api_paginated", side_effect=fake_paginated),
+                mock.patch("bench.github_ops.github_api", return_value=fake_check_runs),
+                mock.patch("bench.github_ops.shutil.which", return_value="/usr/bin/proofline"),
+                mock.patch("bench.github_ops.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["proofline"], timeout=60)),
+            ):
+                s1 = collect_provider_reviews(db_path=db_path, provider_id="proofline")
+                s2 = collect_provider_reviews(db_path=db_path, provider_id="proofline")
+
+            self.assertEqual(s1[0]["capture_seq"], 1)
+            self.assertEqual(s2[0]["capture_seq"], 2)
+            # Substantive issue comment must keep attempt completed even though check run was cancelled
+            self.assertEqual(s1[0]["terminal_status"], "completed")
+            raw_files = sorted(p.name for p in (tmp_dir / "results" / "raw").glob("*.json"))
+            self.assertEqual(raw_files, ["proofline_01_code_only_r1.json", "proofline_01_code_only_r1_capture002.json"])
+            first_bundle = json.loads((tmp_dir / "results" / "raw" / "proofline_01_code_only_r1.json").read_text(encoding="utf-8"))
+            self.assertIn("TimeoutExpired", first_bundle["proofline_cli_error"])
+            conn = connect_ledger(db_path)
+            att = conn.execute("SELECT raw_payload_path FROM attempts WHERE attempt_id = 'proofline:01:code_only:r1'").fetchone()
+            self.assertTrue(att["raw_payload_path"].endswith("proofline_01_code_only_r1.json"))
+            self.assertEqual(conn.execute("SELECT count(*) FROM collection_captures").fetchone()[0], 2)
+            conn.close()
 
     def test_raw_archive_pack_and_unpack_verifies_sha256_and_rejects_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,6 +521,19 @@ class TestLedgerAndScoring(unittest.TestCase):
             cmd_unpack_raw(argparse.Namespace(raw_dir=str(raw_out), archive=str(archive), manifest=str(manifest)))
             self.assertTrue((raw_out / "proofline_01_code_only_r1.json").exists())
 
+            # Missing manifest must fail strict verification
+            missing_manifest = tmp_dir / "does_not_exist.json"
+            with self.assertRaises(FileNotFoundError):
+                cmd_unpack_raw(argparse.Namespace(raw_dir=str(raw_out), archive=str(archive), manifest=str(missing_manifest)))
+
+            # Archive missing a manifest-listed file or containing extra files must fail
+            manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+            manifest_data["entries"].append({**manifest_data["entries"][0], "filename": "missing.json"})
+            bad_manifest = tmp_dir / "BAD_MANIFEST.json"
+            bad_manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cmd_unpack_raw(argparse.Namespace(raw_dir=str(raw_out), archive=str(archive), manifest=str(bad_manifest)))
+
             bad_archive = tmp_dir / "bad.tar.gz"
             with tarfile.open(bad_archive, "w:gz") as tf:
                 payload = b"{}"
@@ -416,7 +541,90 @@ class TestLedgerAndScoring(unittest.TestCase):
                 ti.size = len(payload)
                 tf.addfile(ti, io.BytesIO(payload))
             with self.assertRaises(ValueError):
-                cmd_unpack_raw(argparse.Namespace(raw_dir=str(raw_out), archive=str(bad_archive), manifest=str(tmp_dir / "none.json")))
+                cmd_unpack_raw(argparse.Namespace(raw_dir=str(raw_out), archive=str(bad_archive), manifest=str(manifest)))
+
+    def test_verify_cases_cli_fails_on_expected_outcome_mismatch_and_report_handles_missing_traces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "empty_traces.sqlite"
+            connect_ledger(db_path).close()
+            out_json = tmp_dir / "sc.json"
+            out_md = tmp_dir / "REP.md"
+            cmd_report(argparse.Namespace(db=str(db_path), output_json=str(out_json), output_md=str(out_md)))
+            rep_txt = out_md.read_text(encoding="utf-8")
+            self.assertIn("request_id: not recorded", rep_txt)
+            self.assertIn("template validation not recorded", rep_txt)
+
+            bad_oracle_row = mock.Mock(
+                case_id="01", category="code_defect", is_held_out=False,
+                defect_confirmed=False, expected_code_only="TP", expected_with_snapshot=None,
+                affected_sites=[], lambda_smoke_passed=True,
+            )
+            with mock.patch("bench.cli.export_oracle_report", return_value=[bad_oracle_row]):
+                rc = cmd_verify_cases(argparse.Namespace(output_json=str(tmp_dir / "o.json"), output_md=str(tmp_dir / "o.md")))
+                self.assertEqual(rc, 1)
+
+    def test_provision_rejects_unexpected_case_branch_tip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "branch_guard.sqlite"
+            conn = connect_ledger(db_path)
+            register_provider(conn, "test", "Test", "github_app", "free", "$0", "isolated")
+            register_target_repo(conn, "test", "Swizzle-AI/arb-target-test", 777)
+            conn.close()
+
+            def fake_api(method: str, path: str, token: str, payload=None):
+                if path == "/repos/Swizzle-AI/arb-target-test":
+                    return {"id": 777, "private": True}
+                if path == "/repos/Swizzle-AI/arb-target-test/git/ref/heads/main":
+                    raise RuntimeError("GitHub API GET ... failed (404): Not Found")
+                if path.startswith("/repos/Swizzle-AI/arb-target-test/git/ref/heads/case-"):
+                    return {"object": {"sha": "untracked_tip_sha"}}
+                raise AssertionError(f"Unexpected API call: {method} {path}")
+
+            def fake_git(cmd, **kwargs):
+                if "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef" * 5 + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("bench.github_ops.resolve_github_token", return_value="tok"),
+                mock.patch("bench.github_ops.github_api", side_effect=fake_api),
+                mock.patch("bench.github_ops.subprocess.run", side_effect=fake_git),
+                mock.patch("bench.github_ops.materialize_app"),
+                mock.patch("pathlib.Path.write_text"),
+                mock.patch("bench.github_ops.apply_unified_patch"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    provision_provider_batch(
+                        db_path=db_path, org="Swizzle-AI", provider_id="test",
+                        repo_name="arb-target-test", conditions=["code_only"], case_filter=["01"],
+                    )
+                self.assertIn("unexpected existing branch", str(ctx.exception))
+
+    def test_compute_non_interference_entry_requires_all_starts_and_filters_proofline_comments(self) -> None:
+        complete_bundle = {
+            "pr_number": 2,
+            "check_runs": [
+                {"app": {"slug": "prooflinedev"}, "started_at": "2026-11-28T11:44:15Z", "completed_at": "2026-11-28T11:44:48Z"},
+                {"app": {"slug": "sourcery-ai"}, "started_at": "2026-11-28T11:44:19Z"},
+                {"app": {"slug": "coderabbitai"}, "started_at": "2026-11-28T11:44:25Z"},
+            ],
+            "review_comments": [
+                {"user": {"login": "prooflinedev[bot]"}, "created_at": "2026-11-28T11:44:20Z", "body": "Proofline inline"},
+                {"user": {"login": "paramveersingh-s"}, "created_at": "2026-11-28T11:44:22Z", "body": "Human inline"},
+                {"user": {"login": "sourcery-ai[bot]"}, "created_at": "2026-11-28T11:46:12Z", "body": "Sourcery inline"},
+            ],
+            "reviews": [],
+        }
+        entry = _compute_non_interference_entry(complete_bundle, "01", "code_only")
+        self.assertEqual(entry["ordering_status"], "start_before_comment")
+        self.assertEqual(entry["earliest_bot_comment_actor"], "sourcery-ai[bot]")
+        self.assertEqual(entry["buffer_seconds"], 107)
+
+        missing_cb = {**complete_bundle, "check_runs": complete_bundle["check_runs"][:2]}
+        incomplete_entry = _compute_non_interference_entry(missing_cb, "01", "code_only")
+        self.assertEqual(incomplete_entry["ordering_status"], "incomplete_timestamps")
+        self.assertIsNone(incomplete_entry["buffer_seconds"])
 
 
 if __name__ == "__main__":

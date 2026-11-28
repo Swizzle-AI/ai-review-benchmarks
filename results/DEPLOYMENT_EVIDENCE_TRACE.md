@@ -6,12 +6,12 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
 
 ## 1. Packaged Revision & Cold-Start Lambda Verification Receipts
 
-- **Packaged Git Commit (`SOURCE_COMMIT`):** `77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9`
-- **Generated Inline CloudFormation JSON Template (`review-bench-stack.json`):** `5,736 bytes` (within CloudFormation's `51,200-byte` `ZipFile` limit enforced at `aws/deploy.py:49`)
+- **Packaged Git Commit (`SOURCE_COMMIT`):** `d9a5df67817d4d9332eb896e3dce1952d9c18b6b`
+- **Generated Inline CloudFormation JSON Template (`review-bench-stack.json`):** `5,736 bytes` (within CloudFormation's `51,200-byte` inline template-body limit enforced at `aws/deploy.py:49`)
 - **Official `aws/deploy.py smoke` Receipt (`index.py:handler` in isolated `python -I` subprocess against `:memory:` SQLite, `request_id: local-smoke`):**
 ```json
 {
-  "commit": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
+  "commit": "d9a5df67817d4d9332eb896e3dce1952d9c18b6b",
   "request_id": "local-smoke",
   "report": "Weekly orders",
   "delivered_this_run": 1,
@@ -23,12 +23,12 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
 }
 ```
 - **Unmodified `aws/deploy.py deploy -> verify -> delete` Lifecycle Receipt (In-Process `LocalAwsEmulator` Patched onto `aws/deploy.py:aws`, $0 No-AWS-Card Mode):**
-  - `deploy`: `Deployed 77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9 to ai-review-bench in us-east-1.`
+  - `deploy`: `Deployed d9a5df67817d4d9332eb896e3dce1952d9c18b6b to ai-review-bench in us-east-1.`
   - `verify` response:
 ```json
 {
-  "commit": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
-  "request_id": "emulated-lambda-4245de5a-21e2-429e-b815-0a52b4f67acd",
+  "commit": "d9a5df67817d4d9332eb896e3dce1952d9c18b6b",
+  "request_id": "emulated-lambda-974ce956-36bd-4fa1-b300-75e00554d112",
   "report": "Weekly orders",
   "delivered_this_run": 1,
   "receipt_at": 101,

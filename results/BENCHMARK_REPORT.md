@@ -33,27 +33,27 @@
 | **Proofline** | `FN` | `FN` | `FN` |
 | **Sourcery AI** | `ENV-TP` | `ENV-TP` | `ENV-TP` |
 
-## 4. Formal Non-Interference & Cross-PR Learning Controls
+## 4. Start-Before-Comment Timing Order & Cross-PR Learning Controls
 
 Every primary benchmark pull request (`PR #2`..`PR #14` on `Swizzle-AI/arb-target-proofline`) was opened against a single pinned `pilot/base` commit (`04a2554b8a9e42e5ee91179ebd6c97af725f61c8`, tree identical to `pilot/base` `9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a` containing only `README.md`, `console.py`, `reports.py`, and `migrations/001_initial.sql`). No benchmark harness, oracle, or rubric file ever existed in the reviewed target repository.
 
-To verify zero cross-bot contamination when multiple GitHub Apps observe the same PR, we derive each reviewer's `check_run.started_at` against the earliest substantive review/inline comment timestamp directly from the archived raw bundles (`results/raw_archive.tar.gz` indexed in `results/RAW_EVIDENCE_MANIFEST.json`, extractable via `python -m bench unpack-raw`):
+Across these co-hosted multi-bot PRs, we record each reviewer's `check_run.started_at` against the earliest substantive non-Proofline bot comment timestamp directly from the archived raw bundles (`results/raw_archive.tar.gz` indexed in `results/RAW_EVIDENCE_MANIFEST.json`, extractable via `python -m bench unpack-raw`) to verify start-before-comment ordering (distinct from single-app isolation on per-provider target repos):
 
-| PR | Case & Condition | Proofline `started_at` -> `completed_at` | Sourcery `started_at` | CodeRabbit `started_at` | Earliest Substantive Bot Comment | Non-Interference (`max(started_at) < min(comment_at)`) |
+| PR | Case & Condition | Proofline `started_at` -> `completed_at` | Sourcery `started_at` | CodeRabbit `started_at` | Earliest Substantive Other-Bot Comment | Start-Before-Comment (`max(started_at) < min(comment_at)`) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| `#2` | `01` (`code_only`) | `11:44:15Z` -> `11:44:48Z` | `11:44:19Z` | `11:44:25Z` | `11:46:12Z` (`sourcery-ai[bot]`) | **Verified (`+107s` buffer)** |
-| `#3` | `02` (`code_only`) | `11:44:24Z` -> `11:44:58Z` | `11:44:28Z` | `11:44:33Z` | `11:46:16Z` (`coderabbitai[bot]`) | **Verified (`+103s` buffer)** |
-| `#4` | `03` (`code_only`) | `11:44:43Z` -> `11:45:10Z` | `11:44:47Z` | `11:44:52Z` | `11:45:51Z` (`sourcery-ai[bot]`) | **Verified (`+59s` buffer)** |
-| `#5` | `04` (`code_only`) | `11:44:57Z` -> `11:45:23Z` | `11:45:01Z` | `11:45:08Z` | `11:46:48Z` (`sourcery-ai[bot]`) | **Verified (`+100s` buffer)** |
-| `#6` | `04` (`with_snapshot`) | `11:45:07Z` -> `11:45:36Z` | `11:45:14Z` | `11:45:16Z` | `11:46:58Z` (`coderabbitai[bot]`) | **Verified (`+102s` buffer)** |
-| `#7` | `05` (`code_only`) | `11:45:16Z` -> `11:45:28Z` | `11:45:24Z` | `11:45:27Z` | `11:46:50Z` (`sourcery-ai[bot]`) | **Verified (`+83s` buffer)** |
-| `#8` | `05` (`with_snapshot`) | `11:45:26Z` -> `11:46:08Z` | `11:45:46Z` | `11:45:35Z` | `11:47:22Z` (`coderabbitai[bot]`) | **Verified (`+96s` buffer)** |
-| `#9` | `06` (`code_only`) | `11:45:37Z` -> `11:46:03Z` | `11:46:09Z` | `11:45:51Z` | `11:47:18Z` (`coderabbitai[bot]`) | **Verified (`+69s` buffer)** |
-| `#10` | `06` (`with_snapshot`) | `11:45:47Z` -> `11:46:33Z` | `11:46:25Z` | `11:45:56Z` | `11:47:50Z` (`sourcery-ai[bot]`) | **Verified (`+85s` buffer)** |
-| `#11` | `07` (`code_only`) | `11:45:57Z` -> `11:46:36Z` | `11:46:49Z` | `11:46:07Z` | `11:48:02Z` (`sourcery-ai[bot]`) | **Verified (`+73s` buffer)** |
-| `#12` | `08` (`code_only`) | `11:46:09Z` -> `11:46:29Z` | `11:47:00Z` | `11:46:19Z` | `11:47:57Z` (`sourcery-ai[bot]`) | **Verified (`+57s` buffer)** |
-| `#13` | `09` (`code_only`) | `11:46:19Z` -> `11:46:49Z` | `11:47:08Z` | `11:46:40Z` | `11:48:32Z` (`coderabbitai[bot]`) | **Verified (`+84s` buffer)** |
-| `#14` | `10` (`code_only`) | `11:46:30Z` -> `11:46:50Z` | `11:47:16Z` | `11:46:39Z` | `11:48:36Z` (`sourcery-ai[bot]`) | **Verified (`+80s` buffer)** |
+| `#2` | `01` (`code_only`) | `11:44:15Z` -> `11:44:48Z` | `11:44:19Z` | `11:44:25Z` | `11:46:12Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+107s`)** |
+| `#3` | `02` (`code_only`) | `11:44:24Z` -> `11:44:58Z` | `11:44:28Z` | `11:44:33Z` | `11:46:16Z` (`coderabbitai[bot]`) | **Start-before-comment (`+103s`)** |
+| `#4` | `03` (`code_only`) | `11:44:43Z` -> `11:45:10Z` | `11:44:47Z` | `11:44:52Z` | `11:45:51Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+59s`)** |
+| `#5` | `04` (`code_only`) | `11:44:57Z` -> `11:45:23Z` | `11:45:01Z` | `11:45:08Z` | `11:46:48Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+100s`)** |
+| `#6` | `04` (`with_snapshot`) | `11:45:07Z` -> `11:45:36Z` | `11:45:14Z` | `11:45:16Z` | `11:46:58Z` (`coderabbitai[bot]`) | **Start-before-comment (`+102s`)** |
+| `#7` | `05` (`code_only`) | `11:45:16Z` -> `11:45:28Z` | `11:45:24Z` | `11:45:27Z` | `11:46:50Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+83s`)** |
+| `#8` | `05` (`with_snapshot`) | `11:45:26Z` -> `11:46:08Z` | `11:45:46Z` | `11:45:35Z` | `11:47:22Z` (`coderabbitai[bot]`) | **Start-before-comment (`+96s`)** |
+| `#9` | `06` (`code_only`) | `11:45:37Z` -> `11:46:03Z` | `11:46:09Z` | `11:45:51Z` | `11:47:18Z` (`coderabbitai[bot]`) | **Start-before-comment (`+69s`)** |
+| `#10` | `06` (`with_snapshot`) | `11:45:47Z` -> `11:46:33Z` | `11:46:25Z` | `11:45:56Z` | `11:47:50Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+85s`)** |
+| `#11` | `07` (`code_only`) | `11:45:57Z` -> `11:46:36Z` | `11:46:49Z` | `11:46:07Z` | `11:48:02Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+73s`)** |
+| `#12` | `08` (`code_only`) | `11:46:09Z` -> `11:46:29Z` | `11:47:00Z` | `11:46:19Z` | `11:47:57Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+57s`)** |
+| `#13` | `09` (`code_only`) | `11:46:19Z` -> `11:46:49Z` | `11:47:08Z` | `11:46:40Z` | `11:48:32Z` (`coderabbitai[bot]`) | **Start-before-comment (`+84s`)** |
+| `#14` | `10` (`code_only`) | `11:46:30Z` -> `11:46:50Z` | `11:47:16Z` | `11:46:39Z` | `11:48:36Z` (`sourcery-ai[bot]`) | **Start-before-comment (`+80s`)** |
 
 ## 5. End-to-End Trace of Two Representative Findings
 
@@ -91,7 +91,7 @@ Per `docs/aws.md`, a deployed Lambda only sees the single isolated `:memory:` ex
    - `aws/deploy.py package` renders an inline JSON CloudFormation template (`review-bench-stack.json`; Inline JSON CloudFormation template size: 5736 / 51200 bytes.) embedding `reports.py`, `migrations/`, and `aws/handler.py` inside CloudFormation's `Code.ZipFile` inline script (`index.py`).
    - `aws/deploy.py smoke` runs `index.py:handler(event, context)` in an isolated `python -I` subprocess against an in-memory SQLite database (`:memory:`) with `aws_request_id='local-smoke'`, then enforces `aws/deploy.py:verify_response()`.
    - **What it proves:** Catches **Case `03`** (`deliver_due` returns `0` for `1` due job -> `verify_response` fails), **Case `06`** (`schedule()` writes to `report-dispatch` while `aws/handler.py:13` polls `deliver_due(db, 'reports', ...)` -> `delivered=0, pending=1`), and **Case `08`** (`summary()` adds `'total'` which fails `aws/deploy.py:56`'s strict `{'delivered': 1, 'pending': 0}` dict equality check).
-2. **Unmodified `aws/deploy.py deploy -> verify -> delete` via In-Process AWS CLI Emulator (`environment_kind: emulated-cloudformation-lambda`, `request_id: emulated-lambda-4245de5a-21e2-429e-b815-0a52b4f67acd`):**
+2. **Unmodified `aws/deploy.py deploy -> verify -> delete` via In-Process AWS CLI Emulator (`environment_kind: emulated-cloudformation-lambda`, `request_id: emulated-lambda-974ce956-36bd-4fa1-b300-75e00554d112`):**
    - `bench/aws_trace.py` imports `aws/deploy.py` unmodified and patches `deploy.aws` with `LocalAwsEmulator`, exercising the exact `cloudformation describe-stacks` / `create-stack` / `wait` / `lambda invoke` / `delete-stack` control flow and idempotent second `delete` without needing live AWS credentials or subprocess shell shims.
 3. **Multi-Site Case Snapshot Simulation (`bench/oracle.py`, `inventory-204`, `archive-318`, `subscriptions-416`):**
    - **What `deploy.py` cannot prove:** Single-request `:memory:` Lambda probes pass on **Case `04`** (`workers-17` polling replicas do not run inside `handler.py`) and on **Case `05`** (`handler.py` never invokes `export_to_sink` against `cedar`'s 40-row `archive-11` receiver). Only the two-site snapshot simulator proves those site-specific failures.
@@ -118,3 +118,4 @@ Per the exercise instructions (*"Install Proofline on your own GitHub organizati
 | **Proofline Run #4** (`#discussion_r4719390868`, `#4721603037`) & `MODEL_BUDGET_EXHAUSTED` | `.github/workflows/check.yml` & `results/raw/` | **Warning / Budget:** `unittest` exits 0 on Python 3.12 if 0 tests are collected; 59 raw JSON files (`47,635` lines) caused Proofline to exhaust budget at 85 changed files. | **Fixed.** CI explicitly asserts `suite.countTestCases() > 0` and `res.testsRun > 0`; raw JSONs are compressed into `results/raw_archive.tar.gz` + `results/RAW_EVIDENCE_MANIFEST.json` with `pack-raw`/`unpack-raw` SHA-256 verification. |
 | **Sourcery AI** (`5 blocking security alerts` + High/Medium threads) | `bench/aws_trace.py`, `bench/github_ops.py`, `bench/ledger.py`, `bench/cases.py` | **Security / Correctness:** Flagged dynamic `subprocess.run` and `PROOFLINE_BIN` env taint, plus graded-flag preservation, `pending_review` exclusion, and patch path traversal. | **Fixed.** Replaced `bench/aws_trace.py` subprocess/shim with in-process `importlib` + `unittest.mock.patch.object(deploy_mod, 'aws', ...)`, removed `PROOFLINE_BIN` env lookup for static `'proofline'` command, removed token from remote URL via `GIT_CONFIG_COUNT`, and added unit tests covering path traversal, grading preservation, and blind export. |
 | **Proofline Earlier Rounds & CodeRabbit** (`#4719390799`, `#4719390810`, `#4719272757`, `#4719406918`, `#4719552855`) | `bench/ledger.py`, `bench/github_ops.py`, `bench/cases.py`, `results/` | Repeat consistency predicate mismatch; fallback actor matching; canonical duplicate lookup corruption; cancelled `r=2` PR (`arb-target-coderabbit#5`) and review-body finding (`BLIND-442EBFD81C`); `ENV-PARTIAL` precision / `UNGRADED` guard. | **Fixed.** Unified `_classify_attempt_outcome` requiring exact `outcome == r2_outcome` while excluding `error`/`ungraded` repeats; removed fallback in `matches_provider_actor`; restricted duplicate check to `is_duplicate_delivery = 0`; fixed `arb-target-coderabbit#5` status (`error`) and re-graded `BLIND-442EBFD81C` (`ENV-TP`). |
+| **Proofline Run #5 & CodeRabbit (`d9a5df6`)** (`#4727105426..51`, `#4727123843..935`) | `bench/cases.py`, `bench/ledger.py`, `bench/github_ops.py`, `bench/cli.py`, `.github/workflows/check.yml`, `docs/OPERATING_GUIDE.md` | Trusted repo ID gate & branch protection; immutable `collection_captures` versioning; `TimeoutExpired` handling & issue-comment counting; strict `PILOT_BASE_BLOB_SHAS` verification & CI zero-skip gate; non-zero `verify-cases` exit; atomic `pack-raw` / verified `unpack-raw`; exact provider identity matching; start-before-comment ordering & missing-receipt accuracy. | **Fixed across `bench/`, CI, and `docs/OPERATING_GUIDE.md` + 6 new regression tests.** |

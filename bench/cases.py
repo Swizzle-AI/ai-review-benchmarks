@@ -16,6 +16,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES_DIR = ROOT / "cases"
+PILOT_BASE_SHA = "9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a"
+PILOT_BASE_BLOB_SHAS: dict[str, str] = {
+    "reports.py": "7cd951c14d11e78266698170d64dd3ffad4cd8fc",
+    "console.py": "e81e41dd1462bd5957d032affee4507b994d234a",
+    "migrations/001_initial.sql": "c43cca6dd9d5aee3c2d0c548ee466a93779fb030",
+}
 
 
 @dataclass(frozen=True)
@@ -164,26 +170,33 @@ def apply_unified_patch(base_dir: Path, patch_text: str) -> None:
         target_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
 
-def materialize_app(dest_dir: Path, case_id: str | None = None) -> Path:
-    """Copy clean pilot/base application files into dest_dir (preferring git baseline snapshot) and optionally apply case_id's patch."""
+def materialize_app(dest_dir: Path, case_id: str | None = None, *, strict: bool = True) -> Path:
+    """Materialize exact pinned pilot/base files into dest_dir and optionally apply case_id's patch."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for rel in ["reports.py", "console.py", "migrations/001_initial.sql"]:
+    for rel, expected_blob in PILOT_BASE_BLOB_SHAS.items():
         dst = dest_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        loaded_from_git = False
-        for rev in ("9b5ac64ab0d3ba414c5edec1e64fcdf8b3b19a1a", "79d03777827b88aa23ee9309ebefab5f9766cd09"):
-            proc = subprocess.run(
-                ["git", "-C", str(ROOT), "show", f"{rev}:{rel}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                dst.write_text(proc.stdout, encoding="utf-8")
-                loaded_from_git = True
-                break
-        if not loaded_from_git:
+        rev_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", f"{PILOT_BASE_SHA}:{rel}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        show_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "show", f"{PILOT_BASE_SHA}:{rel}"],
+            capture_output=True,
+            check=False,
+        )
+        blob_ok = rev_proc.returncode == 0 and rev_proc.stdout.strip() == expected_blob
+        if blob_ok and show_proc.returncode == 0 and show_proc.stdout:
+            dst.write_bytes(show_proc.stdout)
+        elif not strict:
             shutil.copy2(ROOT / rel, dst)
+        else:
+            raise RuntimeError(
+                f"Pinned baseline {PILOT_BASE_SHA}:{rel} unavailable or mismatched "
+                f"(got blob={rev_proc.stdout.strip()!r}, expected={expected_blob!r}); fetch full git history."
+            )
     if case_id is not None:
         spec = load_cases(include_held_out=True)[case_id]
         apply_unified_patch(dest_dir, spec.patch_text)

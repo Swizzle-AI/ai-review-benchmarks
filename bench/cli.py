@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -15,9 +16,9 @@ import tempfile
 from typing import Any
 
 from bench.aws_trace import run_end_to_end_deploy_trace
-from bench.cases import ROOT, load_cases, materialize_app
+from bench.cases import PILOT_BASE_SHA, ROOT, load_cases, materialize_app
 from bench.github_ops import (
-    PILOT_BASE_SHA,
+    DEFAULT_PROVIDER_IDENTITIES,
     collect_provider_reviews,
     provision_provider_batch,
     trigger_provider_reviews,
@@ -28,6 +29,7 @@ from bench.ledger import (
     create_or_update_claim,
     ingest_raw_comment,
     register_provider,
+    register_target_repo,
     upsert_attempt,
 )
 from bench.oracle import export_oracle_report, run_lambda_smoke_on_app
@@ -92,25 +94,57 @@ def cmd_verify_cases(args: argparse.Namespace) -> int:
     out_md = Path(args.output_md)
     results = export_oracle_report(out_json, out_md)
     print(f"Verified {len(results)} cases (01..10). Saved JSON to {out_json} and Markdown to {out_md}.")
+    mismatches: list[str] = []
     for r in results:
         smoke_str = "SMOKE_PASS" if r.lambda_smoke_passed else "SMOKE_FAIL"
+        expected_defect = (r.expected_code_only == "TP") or (r.expected_with_snapshot == "ENV-TP")
+        if r.defect_confirmed != expected_defect:
+            mismatches.append(
+                f"Case {r.case_id}: defect_confirmed={r.defect_confirmed} != expected_defect={expected_defect}"
+            )
         print(
             f"  Case {r.case_id} ({r.category}, held_out={r.is_held_out}): "
             f"defect={r.defect_confirmed} | code_only={r.expected_code_only} | "
             f"snapshot={r.expected_with_snapshot} | affected={r.affected_sites} | {smoke_str}"
         )
+    if mismatches:
+        print(f"Oracle ground-truth expectation mismatches: {mismatches}", file=sys.stderr)
+        return 1
     return 0
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [x.strip() for x in raw.split(",") if x.strip()]
 
 
 def cmd_init_db(args: argparse.Namespace) -> int:
     conn = connect_ledger(Path(args.db))
     for pid, name, kind, plan, notes, ctrl in DEFAULT_PROVIDERS:
-        register_provider(conn, pid, name, kind, plan, notes, ctrl)
-    # Record baseline local-smoke trace against pinned pilot/base snapshot
-    with tempfile.TemporaryDirectory() as tmp:
-        base_dir = Path(tmp)
-        materialize_app(base_dir, case_id=None)
-        ok, detail, resp = run_lambda_smoke_on_app(base_dir, PILOT_BASE_SHA)
+        idents = DEFAULT_PROVIDER_IDENTITIES.get(pid, {})
+        register_provider(
+            conn,
+            pid,
+            name,
+            kind,
+            plan,
+            notes,
+            ctrl,
+            actor_logins=sorted(idents.get("actor_logins", set())),
+            app_slugs=sorted(idents.get("app_slugs", set())),
+        )
+    # Record baseline local-smoke trace ONLY when exact pinned pilot/base bytes are available
+    ok = False
+    detail = ""
+    resp: dict[str, Any] = {}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            materialize_app(base_dir, case_id=None, strict=True)
+            ok, detail, resp = run_lambda_smoke_on_app(base_dir, PILOT_BASE_SHA)
+    except RuntimeError as exc:
+        print(f"[warn] Skipping pinned baseline smoke receipt: {exc}", file=sys.stderr)
     if ok:
         with conn:
             conn.execute(
@@ -147,9 +181,21 @@ def cmd_add_provider(args: argparse.Namespace) -> int:
         args.plan,
         args.free_tier_notes,
         args.learning_control,
+        actor_logins=_split_csv(getattr(args, "actor_logins", None)),
+        actor_user_ids=[int(x) for x in _split_csv(getattr(args, "actor_user_ids", None))],
+        app_slugs=_split_csv(getattr(args, "app_slugs", None)),
+        app_ids=[int(x) for x in _split_csv(getattr(args, "app_ids", None))],
     )
     conn.close()
     print(f"Registered provider '{args.provider_id}' in {args.db}.")
+    return 0
+
+
+def cmd_register_target_repo(args: argparse.Namespace) -> int:
+    conn = connect_ledger(Path(args.db))
+    register_target_repo(conn, args.provider, args.repo, int(args.github_repo_id))
+    conn.close()
+    print(f"Registered trusted target repository {args.repo} (id={args.github_repo_id}) for '{args.provider}'.")
     return 0
 
 
@@ -187,8 +233,17 @@ def _fmt_utc_hms(iso_ts: str | None) -> str:
     return dt.strftime("%H:%M:%SZ")
 
 
+OTHER_BOT_LOGINS: set[str] = {
+    "coderabbitai[bot]",
+    "sourcery-ai[bot]",
+    "copilot-pull-request-reviewer[bot]",
+    "gemini-code-assist[bot]",
+    "greptile-apps[bot]",
+}
+
+
 def _compute_non_interference_entry(bundle: dict[str, Any], case_id: str, condition: str) -> dict[str, Any]:
-    """Compute check_run ingestion vs. earliest substantive other-bot comment timestamps from a raw PR bundle."""
+    """Compute check_run ingestion vs. earliest substantive non-Proofline bot comment timestamps."""
     cr_started: dict[str, str] = {}
     pl_completed: str | None = None
     for cr in bundle.get("check_runs") or []:
@@ -201,14 +256,14 @@ def _compute_non_interference_entry(bundle: dict[str, Any], case_id: str, condit
 
     substantive_comments: list[tuple[str, str]] = []
     for rc in bundle.get("review_comments") or []:
-        if (rc.get("body") or "").strip() and rc.get("created_at"):
-            actor = (rc.get("user") or {}).get("login") or "unknown"
+        actor = ((rc.get("user") or {}).get("login") or "").strip()
+        if (rc.get("body") or "").strip() and rc.get("created_at") and actor.lower() in OTHER_BOT_LOGINS:
             substantive_comments.append((rc["created_at"], actor))
     for rev in bundle.get("reviews") or []:
         body = (rev.get("body") or "").strip()
         ts = rev.get("submitted_at")
-        actor = (rev.get("user") or {}).get("login") or "unknown"
-        if body and ts and "prooflinedev" not in actor.lower():
+        actor = ((rev.get("user") or {}).get("login") or "").strip()
+        if body and ts and actor.lower() in OTHER_BOT_LOGINS:
             substantive_comments.append((ts, actor))
 
     pl_cli = (bundle.get("proofline_cli_result") or {}).get("review") or {}
@@ -217,16 +272,18 @@ def _compute_non_interference_entry(bundle: dict[str, Any], case_id: str, condit
     sc_start = cr_started.get("sourcery-ai")
     cb_start = cr_started.get("coderabbitai")
 
-    started_times = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (pl_start, sc_start, cb_start) if t]
     earliest_ts: str | None = None
     earliest_actor: str | None = None
     buffer_sec: int | None = None
+    ordering_status = "incomplete_timestamps"
     if substantive_comments:
         earliest_ts, earliest_actor = min(substantive_comments, key=lambda x: x[0])
-        if started_times:
+        if pl_start and sc_start and cb_start:
+            started_times = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (pl_start, sc_start, cb_start)]
             buffer_sec = int(
                 (datetime.fromisoformat(earliest_ts.replace("Z", "+00:00")) - max(started_times)).total_seconds()
             )
+            ordering_status = "start_before_comment" if buffer_sec > 0 else "comment_before_start"
     return {
         "pr_number": bundle.get("pr_number"),
         "case_id": case_id,
@@ -238,6 +295,7 @@ def _compute_non_interference_entry(bundle: dict[str, Any], case_id: str, condit
         "earliest_bot_comment_at": earliest_ts,
         "earliest_bot_comment_actor": earliest_actor,
         "buffer_seconds": buffer_sec,
+        "ordering_status": ordering_status,
     }
 
 
@@ -255,51 +313,67 @@ def cmd_pack_raw(args: argparse.Namespace) -> int:
     out_archive.parent.mkdir(parents=True, exist_ok=True)
     out_manifest.parent.mkdir(parents=True, exist_ok=True)
 
+    # 1. Read, parse, and validate every JSON bundle before modifying archive/manifest
+    staged_payloads: list[tuple[str, bytes, str]] = []
     manifest_entries: list[dict[str, Any]] = []
     non_interference_rows: list[dict[str, Any]] = []
+    for jp in json_files:
+        raw_bytes = jp.read_bytes()
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        bundle = json.loads(raw_bytes.decode("utf-8"))
+        aid = bundle.get("attempt_id", "")
+        parts = aid.split(":")
+        provider_id = parts[0] if len(parts) > 0 else ""
+        case_id = parts[1] if len(parts) > 1 else ""
+        condition = parts[2] if len(parts) > 2 else ""
+        repeat_str = parts[3] if len(parts) > 3 else "r1"
 
-    with tarfile.open(out_archive, "w:gz") as tf:
-        for jp in json_files:
-            raw_bytes = jp.read_bytes()
-            sha256 = hashlib.sha256(raw_bytes).hexdigest()
-            bundle = json.loads(raw_bytes.decode("utf-8"))
-            aid = bundle.get("attempt_id", "")
-            parts = aid.split(":")
-            provider_id = parts[0] if len(parts) > 0 else ""
-            case_id = parts[1] if len(parts) > 1 else ""
-            condition = parts[2] if len(parts) > 2 else ""
-            repeat_str = parts[3] if len(parts) > 3 else "r1"
-
-            manifest_entries.append({
-                "attempt_id": aid,
-                "filename": jp.name,
-                "repo_full_name": bundle.get("repo_full_name"),
-                "pr_number": bundle.get("pr_number"),
-                "base_sha": bundle.get("base_sha"),
-                "head_sha": bundle.get("head_sha"),
-                "collected_at": bundle.get("collected_at"),
-                "raw_payload_sha256": sha256,
-                "byte_size": len(raw_bytes),
-            })
-            if provider_id == "proofline" and repeat_str == "r1":
-                non_interference_rows.append(_compute_non_interference_entry(bundle, case_id, condition))
-
-            ti = tarfile.TarInfo(name=jp.name)
-            ti.size = len(raw_bytes)
-            ti.mtime = 0
-            ti.mode = 0o644
-            tf.addfile(ti, io.BytesIO(raw_bytes))
+        staged_payloads.append((jp.name, raw_bytes, sha256))
+        manifest_entries.append({
+            "attempt_id": aid,
+            "filename": jp.name,
+            "repo_full_name": bundle.get("repo_full_name"),
+            "pr_number": bundle.get("pr_number"),
+            "base_sha": bundle.get("base_sha"),
+            "head_sha": bundle.get("head_sha"),
+            "collected_at": bundle.get("collected_at"),
+            "raw_payload_sha256": sha256,
+            "byte_size": len(raw_bytes),
+        })
+        if provider_id == "proofline" and repeat_str == "r1":
+            non_interference_rows.append(_compute_non_interference_entry(bundle, case_id, condition))
 
     non_interference_rows.sort(key=lambda r: (r["pr_number"] or 0, r["case_id"]))
-    manifest = {
-        "schema_version": "1.0",
-        "archive_path": str(out_archive.relative_to(ROOT)).replace("\\", "/") if out_archive.is_relative_to(ROOT) else str(out_archive),
-        "archive_sha256": hashlib.sha256(out_archive.read_bytes()).hexdigest(),
-        "total_bundles": len(manifest_entries),
-        "entries": manifest_entries,
-        "primary_batch_non_interference": non_interference_rows,
-    }
-    out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # 2. Build both temporary outputs completely, then atomically replace destinations
+    tmp_archive = out_archive.with_name(f".{out_archive.name}.tmp.{os.getpid()}")
+    tmp_manifest = out_manifest.with_name(f".{out_manifest.name}.tmp.{os.getpid()}")
+    try:
+        with tarfile.open(tmp_archive, "w:gz") as tf:
+            for fname, raw_bytes, _ in staged_payloads:
+                ti = tarfile.TarInfo(name=fname)
+                ti.size = len(raw_bytes)
+                ti.mtime = 0
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(raw_bytes))
+
+        manifest = {
+            "schema_version": "1.0",
+            "archive_path": str(out_archive.relative_to(ROOT)).replace("\\", "/") if out_archive.is_relative_to(ROOT) else str(out_archive),
+            "archive_sha256": hashlib.sha256(tmp_archive.read_bytes()).hexdigest(),
+            "total_bundles": len(manifest_entries),
+            "entries": manifest_entries,
+            "primary_batch_non_interference": non_interference_rows,
+        }
+        tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_archive, out_archive)
+        os.replace(tmp_manifest, out_manifest)
+    except Exception:
+        for p in (tmp_archive, tmp_manifest):
+            if p.exists():
+                p.unlink()
+        raise
+
     print(f"Packed {len(manifest_entries)} raw JSON bundles into {out_archive} and wrote {out_manifest}.")
     return 0
 
@@ -310,39 +384,61 @@ def cmd_unpack_raw(args: argparse.Namespace) -> int:
     raw_dir = Path(args.raw_dir)
     if not archive_path.exists():
         raise FileNotFoundError(f"Archive not found: {archive_path}")
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Manifest required for verified unpack not found: {manifest_path}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = manifest.get("entries") or []
+    expected_hashes: dict[str, str] = {}
+    for entry in entries:
+        fn = entry["filename"]
+        if fn in expected_hashes:
+            raise ValueError(f"Duplicate filename in manifest: {fn}")
+        expected_hashes[fn] = entry["raw_payload_sha256"]
+    if not expected_hashes:
+        raise ValueError(f"Manifest {manifest_path} lists zero bundles.")
+
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_resolved = raw_dir.resolve()
+    seen_files: set[str] = set()
 
-    expected_hashes: dict[str, str] = {}
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for entry in manifest.get("entries", []):
-            expected_hashes[entry["filename"]] = entry["raw_payload_sha256"]
-
-    extracted = 0
-    with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            member_path = Path(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts or len(member_path.parts) != 1:
-                raise ValueError(f"Refusing unsafe archive member path: {member.name}")
-            dest = (raw_dir / member_path.name).resolve()
-            if not dest.is_relative_to(raw_resolved):
-                raise ValueError(f"Refusing path outside raw_dir: {member.name}")
-            src_file = tf.extractfile(member)
-            if src_file is None:
-                continue
-            data = src_file.read()
-            if member_path.name in expected_hashes:
+    with tempfile.TemporaryDirectory(dir=raw_dir.parent) as stage_tmp:
+        stage_dir = Path(stage_tmp)
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                member_path = Path(member.name)
+                if member_path.is_absolute() or ".." in member_path.parts or len(member_path.parts) != 1:
+                    raise ValueError(f"Refusing unsafe archive member path: {member.name}")
+                fname = member_path.name
+                if fname in seen_files:
+                    raise ValueError(f"Duplicate archive member: {fname}")
+                if fname not in expected_hashes:
+                    raise ValueError(f"Unexpected archive member not listed in manifest: {fname}")
+                src_file = tf.extractfile(member)
+                if src_file is None:
+                    raise ValueError(f"Unable to read archive member: {fname}")
+                data = src_file.read()
                 actual_sha = hashlib.sha256(data).hexdigest()
-                if actual_sha != expected_hashes[member_path.name]:
+                if actual_sha != expected_hashes[fname]:
                     raise ValueError(
-                        f"SHA-256 mismatch extracting {member_path.name}: expected {expected_hashes[member_path.name]}, got {actual_sha}"
+                        f"SHA-256 mismatch extracting {fname}: expected {expected_hashes[fname]}, got {actual_sha}"
                     )
-            dest.write_bytes(data)
-            extracted += 1
-    print(f"Unpacked and verified {extracted} raw JSON bundles into {raw_dir}.")
+                seen_files.add(fname)
+                (stage_dir / fname).write_bytes(data)
+
+        missing = set(expected_hashes.keys()) - seen_files
+        if missing:
+            raise ValueError(f"Archive is missing manifest-listed bundle(s): {sorted(missing)}")
+
+        for fname in sorted(seen_files):
+            dest = (raw_dir / fname).resolve()
+            if not dest.is_relative_to(raw_resolved):
+                raise ValueError(f"Refusing path outside raw_dir: {fname}")
+            os.replace(stage_dir / fname, dest)
+
+    print(f"Unpacked and verified {len(seen_files)} raw JSON bundles into {raw_dir}.")
     return 0
 
 
@@ -410,13 +506,13 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     md.extend([
         "",
-        "## 4. Formal Non-Interference & Cross-PR Learning Controls",
+        "## 4. Start-Before-Comment Timing Order & Cross-PR Learning Controls",
         "",
         f"Every primary benchmark pull request (`PR #2`..`PR #14` on `Swizzle-AI/arb-target-proofline`) was opened against a single pinned `pilot/base` commit (`04a2554b8a9e42e5ee91179ebd6c97af725f61c8`, tree identical to `pilot/base` `{PILOT_BASE_SHA}` containing only `README.md`, `console.py`, `reports.py`, and `migrations/001_initial.sql`). No benchmark harness, oracle, or rubric file ever existed in the reviewed target repository.",
         "",
-        "To verify zero cross-bot contamination when multiple GitHub Apps observe the same PR, we derive each reviewer's `check_run.started_at` against the earliest substantive review/inline comment timestamp directly from the archived raw bundles (`results/raw_archive.tar.gz` indexed in `results/RAW_EVIDENCE_MANIFEST.json`, extractable via `python -m bench unpack-raw`):",
+        "Across these co-hosted multi-bot PRs, we record each reviewer's `check_run.started_at` against the earliest substantive non-Proofline bot comment timestamp directly from the archived raw bundles (`results/raw_archive.tar.gz` indexed in `results/RAW_EVIDENCE_MANIFEST.json`, extractable via `python -m bench unpack-raw`) to verify start-before-comment ordering (distinct from single-app isolation on per-provider target repos):",
         "",
-        "| PR | Case & Condition | Proofline `started_at` -> `completed_at` | Sourcery `started_at` | CodeRabbit `started_at` | Earliest Substantive Bot Comment | Non-Interference (`max(started_at) < min(comment_at)`) |",
+        "| PR | Case & Condition | Proofline `started_at` -> `completed_at` | Sourcery `started_at` | CodeRabbit `started_at` | Earliest Substantive Other-Bot Comment | Start-Before-Comment (`max(started_at) < min(comment_at)`) |",
         "| :---: | :--- | :---: | :---: | :---: | :---: | :---: |",
     ])
     ni_rows = manifest.get("primary_batch_non_interference") or []
@@ -428,18 +524,24 @@ def cmd_report(args: argparse.Namespace) -> int:
         eb_actor = ni.get("earliest_bot_comment_actor")
         eb_str = f"`{_fmt_utc_hms(eb_ts)}` (`{eb_actor}`)" if eb_ts else "—"
         buf = ni.get("buffer_seconds")
-        ni_badge = f"**Verified (`+{buf}s` buffer)**" if (buf is not None and buf > 0) else "Pending"
+        ord_st = ni.get("ordering_status")
+        if ord_st == "start_before_comment" and buf is not None:
+            ni_badge = f"**Start-before-comment (`+{buf}s`)**"
+        elif ord_st == "comment_before_start" and buf is not None:
+            ni_badge = f"**Comment-before-start (`{buf}s`)**"
+        else:
+            ni_badge = "Incomplete timestamps"
         md.append(
             f"| `#{ni['pr_number']}` | `{ni['case_id']}` (`{ni['condition']}`) | {pl_span} | {sc_ts} | {cb_ts} | {eb_str} | {ni_badge} |"
         )
     if not ni_rows:
         md.append("| — | — | Run `python -m bench pack-raw` to populate manifest | — | — | — | — |")
 
-    smoke_trace = trace_by_id.get("deploy-py-local-smoke") or {}
-    emu_trace = trace_by_id.get("deploy-py-emulated-cfn-lambda") or {}
-    smoke_req = smoke_trace.get("request_id", "local-smoke")
-    emu_req = emu_trace.get("request_id", "emulated-lambda-n/a")
-    smoke_notes = smoke_trace.get("notes", "Inline JSON CloudFormation template validated within 51,200 bytes.")
+    smoke_trace = trace_by_id.get("deploy-py-local-smoke")
+    emu_trace = trace_by_id.get("deploy-py-emulated-cfn-lambda")
+    smoke_req = smoke_trace["request_id"] if smoke_trace else "not recorded"
+    emu_req = emu_trace["request_id"] if emu_trace else "not recorded"
+    smoke_notes = (smoke_trace.get("notes") or "recorded") if smoke_trace else "template validation not recorded"
 
     md.extend([
         "",
@@ -506,6 +608,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "| **Proofline Run #4** (`#discussion_r4719390868`, `#4721603037`) & `MODEL_BUDGET_EXHAUSTED` | `.github/workflows/check.yml` & `results/raw/` | **Warning / Budget:** `unittest` exits 0 on Python 3.12 if 0 tests are collected; 59 raw JSON files (`47,635` lines) caused Proofline to exhaust budget at 85 changed files. | **Fixed.** CI explicitly asserts `suite.countTestCases() > 0` and `res.testsRun > 0`; raw JSONs are compressed into `results/raw_archive.tar.gz` + `results/RAW_EVIDENCE_MANIFEST.json` with `pack-raw`/`unpack-raw` SHA-256 verification. |",
         "| **Sourcery AI** (`5 blocking security alerts` + High/Medium threads) | `bench/aws_trace.py`, `bench/github_ops.py`, `bench/ledger.py`, `bench/cases.py` | **Security / Correctness:** Flagged dynamic `subprocess.run` and `PROOFLINE_BIN` env taint, plus graded-flag preservation, `pending_review` exclusion, and patch path traversal. | **Fixed.** Replaced `bench/aws_trace.py` subprocess/shim with in-process `importlib` + `unittest.mock.patch.object(deploy_mod, 'aws', ...)`, removed `PROOFLINE_BIN` env lookup for static `'proofline'` command, removed token from remote URL via `GIT_CONFIG_COUNT`, and added unit tests covering path traversal, grading preservation, and blind export. |",
         "| **Proofline Earlier Rounds & CodeRabbit** (`#4719390799`, `#4719390810`, `#4719272757`, `#4719406918`, `#4719552855`) | `bench/ledger.py`, `bench/github_ops.py`, `bench/cases.py`, `results/` | Repeat consistency predicate mismatch; fallback actor matching; canonical duplicate lookup corruption; cancelled `r=2` PR (`arb-target-coderabbit#5`) and review-body finding (`BLIND-442EBFD81C`); `ENV-PARTIAL` precision / `UNGRADED` guard. | **Fixed.** Unified `_classify_attempt_outcome` requiring exact `outcome == r2_outcome` while excluding `error`/`ungraded` repeats; removed fallback in `matches_provider_actor`; restricted duplicate check to `is_duplicate_delivery = 0`; fixed `arb-target-coderabbit#5` status (`error`) and re-graded `BLIND-442EBFD81C` (`ENV-TP`). |",
+        "| **Proofline Run #5 & CodeRabbit (`d9a5df6`)** (`#4727105426..51`, `#4727123843..935`) | `bench/cases.py`, `bench/ledger.py`, `bench/github_ops.py`, `bench/cli.py`, `.github/workflows/check.yml`, `docs/OPERATING_GUIDE.md` | Trusted repo ID gate & branch protection; immutable `collection_captures` versioning; `TimeoutExpired` handling & issue-comment counting; strict `PILOT_BASE_BLOB_SHAS` verification & CI zero-skip gate; non-zero `verify-cases` exit; atomic `pack-raw` / verified `unpack-raw`; exact provider identity matching; start-before-comment ordering & missing-receipt accuracy. | **Fixed across `bench/`, CI, and `docs/OPERATING_GUIDE.md` + 6 new regression tests.** |",
     ])
 
     out_md.write_text("\n".join(md) + "\n", encoding="utf-8")
@@ -534,7 +637,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--plan", default="free-trial")
     ap.add_argument("--free-tier-notes", default="$0 free tier")
     ap.add_argument("--learning-control", default="isolated pilot/base repo")
+    ap.add_argument("--actor-logins", default=None, help="Comma-separated exact GitHub actor logins (e.g. bot[bot])")
+    ap.add_argument("--actor-user-ids", default=None, help="Comma-separated numeric GitHub user IDs")
+    ap.add_argument("--app-slugs", default=None, help="Comma-separated exact GitHub App slugs")
+    ap.add_argument("--app-ids", default=None, help="Comma-separated numeric GitHub App IDs")
     ap.set_defaults(func=cmd_add_provider)
+
+    rt = sub.add_parser("register-target-repo", help="Register a trusted benchmark target repository GitHub ID for a provider")
+    rt.add_argument("--db", default=str(DEFAULT_DB))
+    rt.add_argument("--provider", required=True)
+    rt.add_argument("--repo", required=True)
+    rt.add_argument("--github-repo-id", type=int, required=True)
+    rt.set_defaults(func=cmd_register_target_repo)
 
     eb = sub.add_parser("export-blind", help="Export anonymized claims for provider-blind grading")
     eb.add_argument("--db", default=str(DEFAULT_DB))

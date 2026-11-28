@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "archive_path": "results/raw_archive.tar.gz",
-  "archive_sha256": "23da42db305e23c19490272624151ae83b5b42ea69decd1219c08966e92ee1d5",
+  "archive_sha256": "4b338350eb3b179a68b58871e3ccf272de2d85a119867f909b8463bd14554ac8",
   "total_bundles": 59,
   "entries": [
     {
@@ -665,7 +665,8 @@
       "coderabbit_started_at": "2026-11-27T11:44:25Z",
       "earliest_bot_comment_at": "2026-11-27T11:46:12Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 107
+      "buffer_seconds": 107,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 3,
@@ -677,7 +678,8 @@
       "coderabbit_started_at": "2026-11-27T11:44:33Z",
       "earliest_bot_comment_at": "2026-11-27T11:46:16Z",
       "earliest_bot_comment_actor": "coderabbitai[bot]",
-      "buffer_seconds": 103
+      "buffer_seconds": 103,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 4,
@@ -689,7 +691,8 @@
       "coderabbit_started_at": "2026-11-27T11:44:52Z",
       "earliest_bot_comment_at": "2026-11-27T11:45:51Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 59
+      "buffer_seconds": 59,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 5,
@@ -701,7 +704,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:08Z",
       "earliest_bot_comment_at": "2026-11-27T11:46:48Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 100
+      "buffer_seconds": 100,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 6,
@@ -713,7 +717,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:16Z",
       "earliest_bot_comment_at": "2026-11-27T11:46:58Z",
       "earliest_bot_comment_actor": "coderabbitai[bot]",
-      "buffer_seconds": 102
+      "buffer_seconds": 102,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 7,
@@ -725,7 +730,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:27Z",
       "earliest_bot_comment_at": "2026-11-27T11:46:50Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 83
+      "buffer_seconds": 83,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 8,
@@ -737,7 +743,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:35Z",
       "earliest_bot_comment_at": "2026-11-27T11:47:22Z",
       "earliest_bot_comment_actor": "coderabbitai[bot]",
-      "buffer_seconds": 96
+      "buffer_seconds": 96,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 9,
@@ -749,7 +756,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:51Z",
       "earliest_bot_comment_at": "2026-11-27T11:47:18Z",
       "earliest_bot_comment_actor": "coderabbitai[bot]",
-      "buffer_seconds": 69
+      "buffer_seconds": 69,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 10,
@@ -761,7 +769,8 @@
       "coderabbit_started_at": "2026-11-27T11:45:56Z",
       "earliest_bot_comment_at": "2026-11-27T11:47:50Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 85
+      "buffer_seconds": 85,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 11,
@@ -773,7 +782,8 @@
       "coderabbit_started_at": "2026-11-27T11:46:07Z",
       "earliest_bot_comment_at": "2026-11-27T11:48:02Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 73
+      "buffer_seconds": 73,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 12,
@@ -785,7 +795,8 @@
       "coderabbit_started_at": "2026-11-27T11:46:19Z",
       "earliest_bot_comment_at": "2026-11-27T11:47:57Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 57
+      "buffer_seconds": 57,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 13,
@@ -797,7 +808,8 @@
       "coderabbit_started_at": "2026-11-27T11:46:40Z",
       "earliest_bot_comment_at": "2026-11-27T11:48:32Z",
       "earliest_bot_comment_actor": "coderabbitai[bot]",
-      "buffer_seconds": 84
+      "buffer_seconds": 84,
+      "ordering_status": "start_before_comment"
     },
     {
       "pr_number": 14,
@@ -809,7 +821,8 @@
       "coderabbit_started_at": "2026-11-27T11:46:39Z",
       "earliest_bot_comment_at": "2026-11-27T11:48:36Z",
       "earliest_bot_comment_actor": "sourcery-ai[bot]",
-      "buffer_seconds": 80
+      "buffer_seconds": 80,
+      "ordering_status": "start_before_comment"
     }
   ]
 }

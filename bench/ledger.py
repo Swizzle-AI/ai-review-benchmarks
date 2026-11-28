@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -21,7 +22,28 @@ CREATE TABLE IF NOT EXISTS providers (
     integration_kind TEXT NOT NULL,
     plan_or_model TEXT NOT NULL,
     free_tier_notes TEXT NOT NULL,
-    cross_pr_learning_control TEXT NOT NULL
+    cross_pr_learning_control TEXT NOT NULL,
+    actor_logins TEXT NOT NULL DEFAULT '[]',
+    actor_user_ids TEXT NOT NULL DEFAULT '[]',
+    app_slugs TEXT NOT NULL DEFAULT '[]',
+    app_ids TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS target_repos (
+    provider_id TEXT PRIMARY KEY REFERENCES providers(provider_id),
+    repo_full_name TEXT NOT NULL,
+    github_repo_id INTEGER NOT NULL UNIQUE,
+    registered_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collection_captures (
+    capture_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    capture_seq INTEGER NOT NULL,
+    collected_at TEXT NOT NULL,
+    raw_payload_path TEXT NOT NULL,
+    raw_payload_sha256 TEXT NOT NULL,
+    UNIQUE(attempt_id, capture_seq)
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -119,6 +141,10 @@ def connect_ledger(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     with conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(providers)").fetchall()}
+        for col_name in ("actor_logins", "actor_user_ids", "app_slugs", "app_ids"):
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE providers ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'")
     return conn
 
 
@@ -134,20 +160,34 @@ def register_provider(
     plan_or_model: str,
     free_tier_notes: str,
     cross_pr_learning_control: str,
+    *,
+    actor_logins: list[str] | None = None,
+    actor_user_ids: list[int] | None = None,
+    app_slugs: list[str] | None = None,
+    app_ids: list[int] | None = None,
 ) -> None:
+    logins_json = json.dumps(sorted({a.strip().lower() for a in (actor_logins or []) if a.strip()}))
+    uids_json = json.dumps(sorted({int(u) for u in (actor_user_ids or [])}))
+    slugs_json = json.dumps(sorted({s.strip().lower() for s in (app_slugs or []) if s.strip()}))
+    aids_json = json.dumps(sorted({int(a) for a in (app_ids or [])}))
     with conn:
         conn.execute(
             """
             INSERT INTO providers (
                 provider_id, display_name, integration_kind, plan_or_model,
-                free_tier_notes, cross_pr_learning_control
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                free_tier_notes, cross_pr_learning_control,
+                actor_logins, actor_user_ids, app_slugs, app_ids
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider_id) DO UPDATE SET
                 display_name=excluded.display_name,
                 integration_kind=excluded.integration_kind,
                 plan_or_model=excluded.plan_or_model,
                 free_tier_notes=excluded.free_tier_notes,
-                cross_pr_learning_control=excluded.cross_pr_learning_control
+                cross_pr_learning_control=excluded.cross_pr_learning_control,
+                actor_logins=CASE WHEN excluded.actor_logins != '[]' THEN excluded.actor_logins ELSE providers.actor_logins END,
+                actor_user_ids=CASE WHEN excluded.actor_user_ids != '[]' THEN excluded.actor_user_ids ELSE providers.actor_user_ids END,
+                app_slugs=CASE WHEN excluded.app_slugs != '[]' THEN excluded.app_slugs ELSE providers.app_slugs END,
+                app_ids=CASE WHEN excluded.app_ids != '[]' THEN excluded.app_ids ELSE providers.app_ids END
             """,
             (
                 provider_id,
@@ -156,8 +196,57 @@ def register_provider(
                 plan_or_model,
                 free_tier_notes,
                 cross_pr_learning_control,
+                logins_json,
+                uids_json,
+                slugs_json,
+                aids_json,
             ),
         )
+
+
+def register_target_repo(conn: sqlite3.Connection, provider_id: str, repo_full_name: str, github_repo_id: int) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO target_repos (provider_id, repo_full_name, github_repo_id, registered_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(provider_id) DO UPDATE SET
+                repo_full_name=excluded.repo_full_name,
+                github_repo_id=excluded.github_repo_id,
+                registered_at=excluded.registered_at
+            """,
+            (provider_id, repo_full_name, int(github_repo_id), now_iso),
+        )
+
+
+def get_target_repo(conn: sqlite3.Connection, provider_id: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM target_repos WHERE provider_id = ?", (provider_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def record_collection_capture(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    collected_at: str,
+    raw_payload_path: str,
+    raw_payload_sha256: str,
+) -> int:
+    with conn:
+        cur_max = conn.execute(
+            "SELECT COALESCE(MAX(capture_seq), 0) FROM collection_captures WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()[0]
+        next_seq = int(cur_max) + 1
+        conn.execute(
+            """
+            INSERT INTO collection_captures (attempt_id, capture_seq, collected_at, raw_payload_path, raw_payload_sha256)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (attempt_id, next_seq, collected_at, raw_payload_path, raw_payload_sha256),
+        )
+    return next_seq
 
 
 def upsert_attempt(
@@ -200,8 +289,8 @@ def upsert_attempt(
                 first_response_at=COALESCE(excluded.first_response_at, attempts.first_response_at),
                 completed_at=COALESCE(excluded.completed_at, attempts.completed_at),
                 terminal_status=excluded.terminal_status,
-                raw_payload_path=COALESCE(excluded.raw_payload_path, attempts.raw_payload_path),
-                raw_payload_sha256=COALESCE(excluded.raw_payload_sha256, attempts.raw_payload_sha256),
+                raw_payload_path=COALESCE(attempts.raw_payload_path, excluded.raw_payload_path),
+                raw_payload_sha256=COALESCE(attempts.raw_payload_sha256, excluded.raw_payload_sha256),
                 notes=COALESCE(excluded.notes, attempts.notes)
             """,
             (

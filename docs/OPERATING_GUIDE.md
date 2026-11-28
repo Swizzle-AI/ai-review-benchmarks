@@ -24,14 +24,19 @@ python -m bench add-provider \
   --display-name "Qodo Merge (PR-Agent)" \
   --kind github_app \
   --plan "Free Open-Source / Trial" \
-  --free-tier-notes "$0 trial on isolated private repo" \
-  --learning-control "Isolated pilot/base repo Swizzle-AI/arb-target-qodo-merge"
+  --free-tier-notes '$0 trial on isolated private repo' \
+  --learning-control "Isolated pilot/base repo Swizzle-AI/arb-target-qodo-merge" \
+  --actor-logins "qodo-merge[bot]" \
+  --app-slugs "qodo-merge"
 ```
 
 ### 1.3 Provision an Isolated `pilot/base` Repository & Open Benchmark PRs
 ```bash
 # Dry-run first to inspect planned (case, condition) attempts
 python -m bench provision --org Swizzle-AI --provider proofline --dry-run
+
+# Optional when reusing an already-created benchmark repository: register its trusted GitHub repo ID first
+python -m bench register-target-repo --provider proofline --repo Swizzle-AI/arb-target-proofline --github-repo-id 123456789
 
 # Execute provisioning (creates private repo Swizzle-AI/arb-target-<provider> seeded ONLY with pilot/base)
 # Existing divergent main branches are protected by default unless --allow-reset-main is explicitly passed.
@@ -80,8 +85,8 @@ python -m bench report
 
 ## 2. Tracing Any Score Back to the Original Review & Executable Test
 
-Every score cell in `results/BENCHMARK_REPORT.md` traces through a 4-link chain in `results/bench.sqlite`:
-1. **Scorecard Cell (`matrix[provider][condition][case_id]`):** Lists the `pr_number` and `claims` labels.
-2. **Attempt Record (`attempts.attempt_id`):** Links to the immutable GitHub API snapshot `results/raw/<attempt_id>.json` verified by `raw_payload_sha256`, plus `base_sha` and `head_sha`.
+Every scored cell in `results/scorecard.json` traces through a 4-link chain in `results/bench.sqlite` (note: the Markdown matrix in `results/BENCHMARK_REPORT.md` renders outcomes only; unattempted or ungraded entries have no `pr_number` or graded `claims` and stop before comment-to-test tracing):
+1. **Scorecard Cell (`scorecard.json` `matrix[provider][condition][case_id]`):** Lists the `pr_number` and `claims` labels for completed, graded attempts.
+2. **Attempt Record (`attempts.attempt_id` & `collection_captures`):** Links to the immutable GitHub API snapshot (`results/raw_archive.tar.gz` + `RAW_EVIDENCE_MANIFEST.json`, or versioned `_captureNNN.json` snapshots on re-collection) verified by `raw_payload_sha256`, plus `base_sha` and `head_sha`.
 3. **Deduplicated Comment (`raw_comments.comment_uid`):** Stores the verbatim comment `body`, `author_login`, `created_at`, `html_url`, and `is_duplicate_delivery` flag (`body_norm_sha256` ensures webhook redeliveries are never double-counted).
 4. **Blinded Claim & Verification Test (`claims.blind_id` -> `claims.verification_test`):** Links directly to the deterministic test in `tests/test_benchmark_suite.py` and `bench/oracle.py` that executes the patch and proves whether the claim is true (`TP` / `ENV-TP` / `ENV-ASK`) or false (`FP`).
