@@ -13,10 +13,13 @@ Supports:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -67,33 +70,77 @@ def resolve_github_token() -> str:
     raise RuntimeError("No GitHub token found in GITHUB_TOKEN, .git/config, or git credential manager.")
 
 
+def _parse_next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        m = re.search(r'<([^>]+)>\s*;\s*rel="next"', part)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _github_request(
+    method: str,
+    path_or_url: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    max_retries: int = 3,
+) -> tuple[Any, str | None]:
+    url = path_or_url if path_or_url.startswith("https://") else f"https://api.github.com{path_or_url}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "proofline-ai-review-benchmarks-harness/1.0",
+        **({"Content-Type": "application/json"} if data is not None else {}),
+    }
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                next_url = _parse_next_link(resp.headers.get("Link"))
+                return (json.loads(raw) if raw.strip() else {}), next_url
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")
+            if err.code in (429, 502, 503, 504) and attempt < max_retries:
+                retry_after = err.headers.get("Retry-After") if err.headers else None
+                delay = int(retry_after) if (retry_after and retry_after.isdigit()) else (2 ** attempt)
+                time.sleep(min(delay, 30))
+                continue
+            raise RuntimeError(f"GitHub API {method} {path_or_url} failed ({err.code}): {detail}") from err
+        except urllib.error.URLError as err:
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"GitHub API {method} {path_or_url} network error: {err}") from err
+    raise RuntimeError(f"GitHub API {method} {path_or_url} exhausted retries.")
+
+
 def github_api(
     method: str,
     path: str,
     token: str,
     payload: dict[str, Any] | None = None,
 ) -> Any:
-    url = path if path.startswith("https://") else f"https://api.github.com{path}"
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "proofline-ai-review-benchmarks-harness/1.0",
-            **({"Content-Type": "application/json"} if data is not None else {}),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GitHub API {method} {path} failed ({err.code}): {detail}") from err
+    data, _ = _github_request(method, path, token, payload)
+    return data
+
+
+def github_api_paginated(path: str, token: str) -> list[Any]:
+    sep = "&" if "?" in path else "?"
+    next_url: str | None = f"{path}{sep}per_page=100"
+    items: list[Any] = []
+    while next_url:
+        page, next_url = _github_request("GET", next_url, token)
+        if isinstance(page, list):
+            items.extend(page)
+        elif page:
+            items.append(page)
+    return items
 
 
 def ensure_private_repo(org: str, repo_name: str, token: str, description: str) -> dict[str, Any]:
@@ -140,6 +187,7 @@ def provision_provider_batch(
     repeat_index: int = 1,
     resume: bool = True,
     dry_run: bool = False,
+    allow_reset_main: bool = False,
 ) -> list[dict[str, Any]]:
     """Create isolated pilot/base repo and open PRs for the requested cases/conditions."""
     conn = connect_ledger(db_path)
@@ -194,7 +242,8 @@ def provision_provider_batch(
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
         work.mkdir(parents=True, exist_ok=True)
-        remote_url = f"https://x-access-token:{token}@github.com/{full_repo}.git"
+        remote_url = f"https://github.com/{full_repo}.git"
+        basic_auth = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
 
         def run_git(*gargs: str) -> str:
             env = os.environ.copy()
@@ -204,6 +253,10 @@ def provision_provider_batch(
             env["GIT_COMMITTER_EMAIL"] = "app@example.invalid"
             env["GIT_AUTHOR_DATE"] = "2026-11-01T12:00:00Z"
             env["GIT_COMMITTER_DATE"] = "2026-11-01T12:00:00Z"
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+            env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic_auth}"
             res = subprocess.run(
                 ["git", "-C", str(work), *gargs],
                 check=True,
@@ -222,11 +275,39 @@ def provision_provider_batch(
         run_git("add", "README.md", "console.py", "reports.py", "migrations/001_initial.sql")
         run_git("commit", "-m", "Add the scheduled report service and console")
         base_sha = run_git("rev-parse", "HEAD")
-        run_git("push", "-u", "origin", "main", "--force")
+        local_tree_sha = run_git("rev-parse", "HEAD^{tree}")
+
+        # Verify remote main state safely before pushing: never force-reset a divergent main unless explicit.
+        existing_main_sha: str | None = None
+        try:
+            ref_info = github_api("GET", f"/repos/{full_repo}/git/ref/heads/main", token)
+            existing_main_sha = (ref_info.get("object") or {}).get("sha")
+        except RuntimeError as err:
+            if "(404)" not in str(err) and "(409)" not in str(err):
+                raise
+
+        if existing_main_sha is None:
+            run_git("push", "-u", "origin", "main")
+        elif existing_main_sha == base_sha:
+            pass
+        else:
+            remote_commit = github_api("GET", f"/repos/{full_repo}/git/commits/{existing_main_sha}", token)
+            remote_tree_sha = (remote_commit.get("tree") or {}).get("sha")
+            if remote_tree_sha == local_tree_sha:
+                run_git("fetch", "origin", "main")
+                base_sha = existing_main_sha
+            elif allow_reset_main:
+                run_git("push", "-u", "origin", "main", "--force")
+            else:
+                conn.close()
+                raise RuntimeError(
+                    f"Refusing to overwrite divergent main branch on {full_repo} ({existing_main_sha}); "
+                    "pass allow_reset_main=True (--allow-reset-main) only when intentionally resetting a dedicated benchmark repo."
+                )
 
         for spec, cond in planned:
             branch = f"case-{spec.case_id}-{cond}-r{repeat_index}"
-            run_git(" checkout", "-B", branch, base_sha) if False else run_git("checkout", "-B", branch, base_sha)
+            run_git("checkout", "-B", branch, base_sha)
             # Clean any untracked migration from previous case
             for f in (work / "migrations").glob("002_*.sql"):
                 f.unlink()
@@ -402,23 +483,28 @@ def collect_provider_reviews(
         pr_num = att["pr_number"]
         head_sha = att["head_sha"]
 
-        reviews = github_api("GET", f"/repos/{repo}/pulls/{pr_num}/reviews", token)
-        review_comments = github_api("GET", f"/repos/{repo}/pulls/{pr_num}/comments", token)
-        issue_comments = github_api("GET", f"/repos/{repo}/issues/{pr_num}/comments", token)
-        check_runs_resp = github_api("GET", f"/repos/{repo}/commits/{head_sha}/check-runs", token)
-        check_runs = check_runs_resp.get("check_runs", []) if isinstance(check_runs_resp, dict) else []
+        try:
+            reviews = github_api_paginated(f"/repos/{repo}/pulls/{pr_num}/reviews", token)
+            review_comments = github_api_paginated(f"/repos/{repo}/pulls/{pr_num}/comments", token)
+            issue_comments = github_api_paginated(f"/repos/{repo}/issues/{pr_num}/comments", token)
+            check_runs_resp = github_api("GET", f"/repos/{repo}/commits/{head_sha}/check-runs?per_page=100", token)
+            check_runs = check_runs_resp.get("check_runs", []) if isinstance(check_runs_resp, dict) else []
+        except RuntimeError as exc:
+            collected_summary.append({"attempt_id": aid, "pr_number": pr_num, "terminal_status": "fetch_error", "error": str(exc)})
+            continue
 
         proofline_cli_result = None
-        import shutil as _shutil
-        env_pl = os.environ.get("PROOFLINE_BIN", "").strip()
-        which_pl = _shutil.which("proofline")
-        proofline_exe = Path(env_pl) if env_pl else (Path(which_pl) if which_pl else Path(r"D:\Projects\OSS\proofline-cli\proofline.exe"))
-        if att["provider_id"] == "proofline" and proofline_exe.exists():
+        if (
+            att["provider_id"] == "proofline"
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            and shutil.which("proofline") is not None
+        ):
             pl_proc = subprocess.run(
-                [str(proofline_exe), "findings", "--repo", repo, "--pr", str(pr_num), "--json"],
+                ["proofline", "findings", "--repo", repo, "--pr", str(int(pr_num)), "--json"],
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=60,
             )
             raw_pl = (pl_proc.stdout or "").strip()
             if raw_pl.startswith("{"):
@@ -449,6 +535,8 @@ def collect_provider_reviews(
         timestamps: list[str] = []
         new_comments = 0
         quota_hit = False
+        provider_errored = False
+        substantive_count = 0
 
         QUOTA_EXHAUSTED_PHRASES = (
             "rate limit exceeded",
@@ -460,8 +548,11 @@ def collect_provider_reviews(
             "upgrade your plan",
         )
 
-        # Ingest top-level PR reviews
+        # Ingest top-level PR reviews matching current head_sha
         for rev in reviews:
+            rev_commit = rev.get("commit_id")
+            if rev_commit and rev_commit != head_sha:
+                continue
             login = (rev.get("user") or {}).get("login", "unknown")
             if login.lower() in skip_logins or not matches_provider_actor(att["provider_id"], login):
                 continue
@@ -472,6 +563,8 @@ def collect_provider_reviews(
                 continue
             if any(q in body.lower() for q in QUOTA_EXHAUSTED_PHRASES):
                 quota_hit = True
+            else:
+                substantive_count += 1
             cuid = f"review:{aid}:{rev['id']}"
             if ingest_raw_comment(
                 conn,
@@ -496,6 +589,7 @@ def collect_provider_reviews(
             timestamps.append(ts)
             if not body:
                 continue
+            substantive_count += 1
             cuid = f"inline:{aid}:{rc['id']}"
             if ingest_raw_comment(
                 conn,
@@ -538,15 +632,26 @@ def collect_provider_reviews(
                 new_comments += 1
                 create_or_update_claim(conn, claim_id=cuid, attempt_id=aid, comment_uid=cuid, raw_text=body)
 
-        # Ingest check-run summaries from non-GitHub-Actions reviewer apps
+        # Ingest completed check-run summaries from non-GitHub-Actions reviewer apps
         for cr in check_runs:
             app_slug = ((cr.get("app") or {}).get("slug") or "").lower()
             if app_slug in ("github-actions", "") or not matches_provider_actor(att["provider_id"], app_slug):
                 continue
+            if cr.get("status") != "completed":
+                continue
             ts = cr.get("completed_at") or cr.get("started_at") or datetime.now(timezone.utc).isoformat()
             timestamps.append(ts)
             out = cr.get("output") or {}
-            summary_text = "\n\n".join(filter(None, [out.get("title"), out.get("summary"), out.get("text")])).strip()
+            title = (out.get("title") or "").strip()
+            summary_text = "\n\n".join(filter(None, [title, out.get("summary"), out.get("text")])).strip()
+            conclusion = (cr.get("conclusion") or "").lower()
+            if (
+                conclusion in ("cancelled", "timed_out", "action_required")
+                or title.lower() == "errored"
+                or "failed to review your pull request" in summary_text.lower()
+                or "review cancelled" in summary_text.lower()
+            ):
+                provider_errored = True
             if summary_text:
                 if any(q in summary_text.lower() for q in QUOTA_EXHAUSTED_PHRASES):
                     quota_hit = True
@@ -571,6 +676,7 @@ def collect_provider_reviews(
             ts = rev_obj.get("completed_at") or rev_obj.get("created_at") or datetime.now(timezone.utc).isoformat()
             timestamps.append(ts)
             for idx, fnd in enumerate(ca.get("findings") or []):
+                substantive_count += 1
                 fbody = json.dumps(fnd, ensure_ascii=False)
                 cuid = f"proofline_finding:{aid}:{rev_obj.get('id','run')}:{idx}"
                 if ingest_raw_comment(
@@ -608,6 +714,8 @@ def collect_provider_reviews(
         ).fetchone()[0]
         if quota_hit:
             term_status = "quota_stopped"
+        elif provider_errored and substantive_count == 0:
+            term_status = "error"
         elif total_stored > 0:
             term_status = "completed"
         elif timestamps:

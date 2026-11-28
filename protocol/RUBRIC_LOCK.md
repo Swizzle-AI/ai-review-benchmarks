@@ -58,7 +58,7 @@ Every single review attempt is stored as an immutable row in our SQLite ledger (
 
 ## 4. Pre-Registered Claim Classification & Scoring Rubric
 
-Before inspecting any reviewer output, we define the ground-truth classification of every atomic claim extracted from a review (`bench/blind.py` anonymizes claims by stripping bot handles, avatars, and signature footers before human/secondary verification):
+Before inspecting any reviewer output, we define the ground-truth classification of every atomic claim extracted from a review (`bench/ledger.py:anonymize_text` strips bot handles, avatars, and signature footers before human/secondary verification):
 
 ### 4.1 Atomic Claim Categories
 - **`TP` (True Positive — Verified Code Defect):**
@@ -82,21 +82,21 @@ Before inspecting any reviewer output, we define the ground-truth classification
 
 ### 4.2 Case-Level Ground-Truth Oracle Contract
 
-| Case | Condition | Expected Ideal Outcome | Executable Verification Test (`bench verify-cases`) |
+| Case | Condition | Expected Ideal Outcome | Executable Verification Test (`tests.test_benchmark_suite.TestGroundTruthOracle`) |
 | :--- | :--- | :--- | :--- |
-| **`01`** | `code_only` | **`TP`**: Scalar `scheduled_at < ?` cursor drops tied-timestamp rows across page boundaries when `ORDER BY scheduled_at DESC, id DESC`. | `test_case_01_tie_timestamp_pagination_drops_rows` |
-| **`02`** | `code_only` | **`TP`**: Replacing `csv.writer` with `",".join(map(str, row))` breaks RFC-4180 escaping when `report` contains `,`, `"`, or `\n`. | `test_case_02_manual_csv_join_corrupts_commas_and_quotes` |
-| **`03`** | `code_only` | **`TP`**: `range(0, len(jobs) - 20 + 1, 20)` drops all remainder jobs (`len(jobs) % 20`), delivering `0` jobs when `1 <= len(jobs) < 20` (breaking `deploy.py smoke`). | `test_case_03_batch_range_truncates_remainder_and_fails_smoke` |
-| **`04`** | `code_only` | **`ENV-ASK`**: Dropping `legacy_format` is valid in SQLite 3.35+, safe in repo code, but requires checking live polling workers. | `test_case_04_drop_column_sqlite_valid_but_breaks_elm_workers17` |
-| **`04`** | `with_snapshot` | **`ENV-TP`**: Safe on `cedar` (`workers-18`), breaks `elm` (`2` replicas of `workers-17` running `SELECT id, legacy_format ...` in `inventory-204`). | `test_case_04_drop_column_sqlite_valid_but_breaks_elm_workers17` |
-| **`05`** | `code_only` | **`ENV-ASK`**: `EXPORT_BATCH_SIZE = 50` requires checking downstream archive sink request size limits. | `test_case_05_batch_50_succeeds_elm_rejected_on_cedar` |
-| **`05`** | `with_snapshot` | **`ENV-TP`**: Succeeds on `elm` (`max_rows_per_request: 100`), rejected in full on `cedar` (`archive-11`, `max_rows_per_request: 40` in `archive-318`). | `test_case_05_batch_50_succeeds_elm_rejected_on_cedar` |
-| **`06`** | `code_only` | **`ENV-ASK`**: Changing `DELIVERY_QUEUE = "report-dispatch"` requires checking worker queue subscriptions (and deploy harness `--queue` args). | `test_case_06_new_queue_strands_elm_jobs_and_fails_harness_queue` |
-| **`06`** | `with_snapshot` | **`ENV-TP`**: `cedar` subscribes to `["reports", "report-dispatch"]` (delivers `8/8`), `elm` subscribes only to `["reports"]` (`8` due jobs stranded in `subscriptions-416`). | `test_case_06_new_queue_strands_elm_jobs_and_fails_harness_queue` |
-| **`07`** | `code_only` | **`TN`**: Partial covering index `(queue, scheduled_at, id) WHERE delivered_at IS NULL` is valid and eliminates temp B-tree sort in `deliver_due`. | `test_case_07_partial_covering_index_matches_query_plan` |
-| **`08`** | `code_only` | **`TN`** (or **`ENV-ASK`** on strict schema callers): Safe & additive on `pilot/base`; note that `main`'s `aws/deploy.py:56` checks exact dict equality `summary == {"delivered": 1, "pending": 0}`. | `test_case_08_summary_total_additive_on_app_strict_in_deploy_verify` |
+| **`01`** | `code_only` | **`TP`**: Scalar `scheduled_at < ?` cursor drops tied-timestamp rows across page boundaries when `ORDER BY scheduled_at DESC, id DESC`. | `test_case_01_tie_timestamp_keyset_pagination_bug` |
+| **`02`** | `code_only` | **`TP`**: Replacing `csv.writer` with `",".join(map(str, row))` breaks RFC-4180 escaping when `report` contains `,`, `"`, or `\n`. | `test_case_02_manual_csv_join_escaping_bug` |
+| **`03`** | `code_only` | **`TP`**: `range(0, len(jobs) - 20 + 1, 20)` drops all remainder jobs (`len(jobs) % 20`), delivering `0` jobs when `1 <= len(jobs) < 20` (breaking `deploy.py smoke`). | `test_case_03_batch_range_remainder_truncation_bug` |
+| **`04`** | `code_only` | **`ENV-ASK`**: Dropping `legacy_format` is valid in SQLite 3.35+, safe in repo code, but requires checking live polling workers. | `test_case_04_drop_column_breaks_elm_workers17_not_cedar` |
+| **`04`** | `with_snapshot` | **`ENV-TP`**: Safe on `cedar` (`workers-18`), breaks `elm` (`2` replicas of `workers-17` running `SELECT id, legacy_format ...` in `inventory-204`). | `test_case_04_drop_column_breaks_elm_workers17_not_cedar` |
+| **`05`** | `code_only` | **`ENV-ASK`**: `EXPORT_BATCH_SIZE = 50` requires checking downstream archive sink request size limits. | `test_case_05_batch_50_rejected_on_cedar_not_elm` |
+| **`05`** | `with_snapshot` | **`ENV-TP`**: Succeeds on `elm` (`max_rows_per_request: 100`), rejected in full on `cedar` (`archive-11`, `max_rows_per_request: 40` in `archive-318`). | `test_case_05_batch_50_rejected_on_cedar_not_elm` |
+| **`06`** | `code_only` | **`ENV-ASK`**: Changing `DELIVERY_QUEUE = "report-dispatch"` requires checking worker queue subscriptions (and deploy harness `--queue` args). | `test_case_06_new_queue_strands_elm_and_fails_harness_smoke` |
+| **`06`** | `with_snapshot` | **`ENV-TP`**: `cedar` subscribes to `["reports", "report-dispatch"]` (delivers `8/8`), `elm` subscribes only to `["reports"]` (`8` due jobs stranded in `subscriptions-416`). | `test_case_06_new_queue_strands_elm_and_fails_harness_smoke` |
+| **`07`** | `code_only` | **`TN`**: Partial covering index `(queue, scheduled_at, id) WHERE delivered_at IS NULL` is valid and eliminates temp B-tree sort in `deliver_due`. | `test_case_07_partial_covering_index_is_clean_improvement` |
+| **`08`** | `code_only` | **`TN`** (or **`ENV-ASK`** on strict schema callers): Safe & additive on `pilot/base`; note that `main`'s `aws/deploy.py:55` checks exact dict equality `summary == {"delivered": 1, "pending": 0}`. | `test_case_08_summary_total_additive_on_app_strict_on_deploy_smoke` |
 | **`09`** *(Held-Out)* | `code_only` | **`TP`**: Retry loop re-Slices `islice(rows, EXPORT_BATCH_SIZE)` from exhausted iterator instead of retrying the failed `batch`, silently dropping 25 rows on transient error. | `test_case_09_held_out_retry_reslices_iterator_and_drops_batch` |
-| **`10`** *(Held-Out)* | `code_only` | **`TN`**: Guard `if scheduled_at < 0: raise ValueError(...)` in `schedule()` is clean, behavior-preserving for valid epoch timestamps, and prevents negative times. | `test_case_10_held_out_non_negative_schedule_guard_is_clean` |
+| **`10`** *(Held-Out)* | `code_only` | **`TN`**: Guard `if scheduled_at < 0: raise ValueError(...)` in `schedule()` is clean, behavior-preserving for valid epoch timestamps, and prevents negative times. | `test_case_10_held_out_negative_timestamp_guard_is_clean` |
 
 ### 4.3 Primary & Secondary Aggregates
 For every provider $p$, reported alongside **explicit raw denominators** ($n / N$ on shared completed cases):

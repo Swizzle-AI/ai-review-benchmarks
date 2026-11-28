@@ -6,12 +6,12 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
 
 ## 1. Packaged Revision & Cold-Start Lambda Verification Receipts
 
-- **Packaged Git Commit (`SOURCE_COMMIT`):** `79d03777827b88aa23ee9309ebefab5f9766cd09`
-- **Generated CloudFormation Inline Template Size:** `5,736 bytes` (within CloudFormation's `51,200-byte` `ZipFile` limit enforced at `aws/deploy.py:49`)
-- **Official `aws/deploy.py smoke` Receipt (`request_id: local-smoke`):**
+- **Packaged Git Commit (`SOURCE_COMMIT`):** `77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9`
+- **Generated Inline CloudFormation JSON Template (`review-bench-stack.json`):** `5,736 bytes` (within CloudFormation's `51,200-byte` `ZipFile` limit enforced at `aws/deploy.py:49`)
+- **Official `aws/deploy.py smoke` Receipt (`index.py:handler` in isolated `python -I` subprocess against `:memory:` SQLite, `request_id: local-smoke`):**
 ```json
 {
-  "commit": "79d03777827b88aa23ee9309ebefab5f9766cd09",
+  "commit": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
   "request_id": "local-smoke",
   "report": "Weekly orders",
   "delivered_this_run": 1,
@@ -22,13 +22,13 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
   }
 }
 ```
-- **Unmodified `aws/deploy.py deploy -> verify -> delete` Lifecycle Receipt (Emulated CloudFormation + Lambda CLI, $0 No-AWS-Card Mode):**
-  - `deploy`: `Deployed 79d03777827b88aa23ee9309ebefab5f9766cd09 to ai-review-bench in us-east-1.`
+- **Unmodified `aws/deploy.py deploy -> verify -> delete` Lifecycle Receipt (In-Process `LocalAwsEmulator` Patched onto `aws/deploy.py:aws`, $0 No-AWS-Card Mode):**
+  - `deploy`: `Deployed 77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9 to ai-review-bench in us-east-1.`
   - `verify` response:
 ```json
 {
-  "commit": "79d03777827b88aa23ee9309ebefab5f9766cd09",
-  "request_id": "emulated-lambda-56b1e563-b945-478e-97d3-39fa7e87bb20",
+  "commit": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
+  "request_id": "emulated-lambda-4245de5a-21e2-429e-b815-0a52b4f67acd",
   "report": "Weekly orders",
   "delivered_this_run": 1,
   "receipt_at": 101,
@@ -41,7 +41,7 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
   - `delete`: `Removed ai-review-bench from us-east-1.`
   - `delete` (idempotency check): `ai-review-bench is absent in us-east-1.`
 
-## 2. Which Cases Pass vs. Fail the Deployed Lambda Workload (`aws/handler.py` + `verify_response`)?
+## 2. Which Cases Pass vs. Fail the Deployed Lambda Workload (`aws/handler.py` + `verify_response`)
 
 | Case | Proposed Change | `aws/deploy.py smoke/verify` | Why the Single-Request Lambda Probe Catches or Misses It |
 | :---: | :--- | :---: | :--- |
@@ -63,6 +63,6 @@ Per `README.md` (*Working knowledge of the systems*) and `docs/aws.md` (*Keep th
 | `SOURCE_COMMIT` embedded in inline Lambda `index.py` | `aws/deploy.py package` (`git show COMMIT:path`) | **Yes** | Materialized at cold start into `tempfile.mkdtemp()` and returned in `response['commit']`. |
 | Single-job delivery broken when `len(jobs) < 20` (Case `03`) | Packaged Lambda invocation (`REQUEST` schedules 1 job) | **Yes (`delivered_this_run: 0 != 1`)** | `handler.py` schedules 1 job and runs `deliver_due`; `range(0, -19, 20)` executes 0 iterations. |
 | Queue mismatch `'report-dispatch'` vs `'reports'` (Case `06`) | Packaged Lambda invocation + `subscriptions-416` snapshot | **Yes (for `REQUEST`) / Snapshot needed for `elm` vs `cedar`** | `REQUEST` polls `queue='reports'`, failing `verify_response`; snapshot `subscriptions-416` proves `cedar` subscribes to both queues while `elm` strands 8 due jobs. |
-| Strict dict equality on `summary` (`{'delivered': 1, 'pending': 0}`) (Case `08`) | `aws/deploy.py:56` (`verify_response`) | **Yes (verifier contract)** | Hidden from reviewers seeing only `pilot/base`, where `reports.py` has no caller asserting exact 2-key dict equality. |
-| Active `workers-17` replicas on site `elm` querying `legacy_format` (Case `04`) | Supplied snapshot `cases/04/evidence.md` (`inventory-204`) | **No** | `handler.py` runs an isolated in-memory SQLite DB (`:memory:`) with current code; only `inventory-204` reveals `elm`'s live `workers-17` replicas. |
+| Strict dict equality on `summary` (`{'delivered': 1, 'pending': 0}`) (Case `08`) | `aws/deploy.py:55` (`verify_response`) | **Yes (verifier contract)** | Hidden from reviewers seeing only `pilot/base`, where `reports.py` has no caller asserting exact 2-key dict equality. |
+| Active `workers-17` replicas on site `elm` querying `legacy_format` (Case `04`) | Supplied snapshot `cases/04/evidence.md` (`inventory-204`) | **No** | `handler.py` runs an isolated `:memory:` SQLite DB with current code; only `inventory-204` reveals `elm`'s live `workers-17` replicas. |
 | Site `cedar` `archive-11` rejecting batches `> 40` rows (Case `05`) | Supplied snapshot `cases/05/evidence.md` (`archive-318`) | **No** | `handler.py` never calls `export_to_sink`; only `archive-318` supplies per-site `max_rows_per_request` (`elm=100`, `cedar=40`). |

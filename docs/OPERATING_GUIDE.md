@@ -34,6 +34,7 @@ python -m bench add-provider \
 python -m bench provision --org Swizzle-AI --provider proofline --dry-run
 
 # Execute provisioning (creates private repo Swizzle-AI/arb-target-<provider> seeded ONLY with pilot/base)
+# Existing divergent main branches are protected by default unless --allow-reset-main is explicitly passed.
 python -m bench provision --org Swizzle-AI --provider proofline --conditions code_only,with_snapshot
 ```
 
@@ -52,6 +53,12 @@ python -m bench trigger --provider coderabbit
 # Collect all PR reviews, inline diff comments, issue comments, and check runs
 # Writes immutable raw JSON payloads to results/raw/<attempt_id>.json with SHA-256 hashes
 python -m bench collect --provider proofline
+
+# Archive raw JSON bundles into results/raw_archive.tar.gz + results/RAW_EVIDENCE_MANIFEST.json
+python -m bench pack-raw
+
+# Extract & SHA-256 verify archived raw JSON payloads on demand
+python -m bench unpack-raw
 
 # Export provider-blind claim cards (bot names, avatars, and URLs stripped -> BLIND-<hash>)
 python -m bench export-blind --output results/blind_claims.json

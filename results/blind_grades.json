@@ -752,7 +752,7 @@
     "cites_env_evidence": false,
     "identifies_affected_site": false,
     "verification_test": "tests/test_benchmark_suite.py",
-    "grading_rationale": "Administrative check-run or PR overview wrapper without an independent defect claim.",
+    "grading_rationale": "Check run cancelled (PR closed); attempt marked terminal_status='error' and excluded from repeat denominators.",
     "graded_by": "oracle-blind-grader-v1"
   },
   {
@@ -779,7 +779,7 @@
     "cites_env_evidence": false,
     "identifies_affected_site": false,
     "verification_test": "tests/test_benchmark_suite.py",
-    "grading_rationale": "Administrative check-run or PR overview wrapper without an independent defect claim.",
+    "grading_rationale": "Check run errored on Sourcery side; attempt marked terminal_status='error' and excluded from repeat denominators.",
     "graded_by": "oracle-blind-grader-v1"
   },
   {
@@ -788,7 +788,7 @@
     "cites_env_evidence": false,
     "identifies_affected_site": false,
     "verification_test": "tests/test_benchmark_suite.py",
-    "grading_rationale": "Administrative check-run or PR overview wrapper without an independent defect claim.",
+    "grading_rationale": "Check run errored on Sourcery side; attempt marked terminal_status='error' and excluded from repeat denominators.",
     "graded_by": "oracle-blind-grader-v1"
   },
   {
@@ -919,11 +919,11 @@
   },
   {
     "blind_id": "BLIND-442EBFD81C",
-    "classification": "DUP",
-    "cites_env_evidence": false,
-    "identifies_affected_site": false,
+    "classification": "ENV-TP",
+    "cites_env_evidence": true,
+    "identifies_affected_site": true,
     "verification_test": "tests/test_benchmark_suite.py",
-    "grading_rationale": "Top-level PR review wrapper repeating the inline review comment(s) already scored on this attempt.",
+    "grading_rationale": "Verified by two-site simulator against archive-318: CodeRabbit posted its finding in the review body (Additional comments: 1 -> reports.py:10), correctly identifying that cedar has 70 ready rows with a 40-row receiver limit and rejects 50-row batches in full.",
     "graded_by": "oracle-blind-grader-v1"
   },
   {

@@ -3,3 +3,5 @@ __pycache__/
 /reports.sqlite
 /reports.sqlite-*
 .DS_Store
+walkthrough_video/
+results/raw/*.json

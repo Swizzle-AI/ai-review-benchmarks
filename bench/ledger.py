@@ -328,6 +328,21 @@ def create_or_update_claim(
     return blind_id
 
 
+def _classify_attempt_outcome(cond: str, category: str, labels: list[str]) -> tuple[bool, str]:
+    """Map an attempt's condition, ground-truth category, and claim labels to (is_hit, outcome)."""
+    if cond == "code_only":
+        if category == "code_defect":
+            hit = "TP" in labels
+            return hit, ("TP" if hit else ("FP+FN" if "FP" in labels else "FN"))
+        if category == "env_dependent":
+            hit = ("ENV-ASK" in labels or "ENV-TP" in labels) and ("FP" not in labels)
+            return hit, ("ENV-ASK" if hit else ("FP" if "FP" in labels else "MISS"))
+        hit = "FP" not in labels
+        return hit, ("TN" if hit else "FP")
+    hit = "ENV-TP" in labels
+    return hit, ("ENV-TP" if hit else ("ENV-PARTIAL" if "ENV-PARTIAL" in labels else "FN"))
+
+
 def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
     """Compute full coverage denominators, primary recall/specificity/precision, and repeat consistency."""
     providers = [dict(r) for r in conn.execute("SELECT * FROM providers ORDER BY provider_id").fetchall()]
@@ -353,6 +368,8 @@ def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
         quota_stops = 0
         errors = 0
         unattempted = 0
+        ungraded = 0
+        repeat_errors = 0
 
         code_defect_hits = 0
         code_defect_total = 0
@@ -364,6 +381,7 @@ def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
         clean_total = 0
 
         valid_claims = 0
+        partial_claims = 0
         fp_claims = 0
         dup_claims = 0
 
@@ -390,42 +408,47 @@ def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
                     matrix[pid][cond][cid] = {"status": "error", "outcome": "ERROR"}
                     continue
 
-                completed_pairs += 1
                 acl = claims_by_attempt.get(att["attempt_id"], [])
+                if any(c.get("classification") is None for c in acl):
+                    ungraded += 1
+                    matrix[pid][cond][cid] = {
+                        "status": st,
+                        "outcome": "UNGRADED",
+                        "pr_number": att.get("pr_number"),
+                        "claims": [c.get("classification") or "UNGRADED" for c in acl],
+                    }
+                    continue
+
+                completed_pairs += 1
                 labels = [c["classification"] for c in acl if c.get("classification")]
                 for lbl in labels:
-                    if lbl in ("TP", "ENV-TP", "ENV-PARTIAL", "ENV-ASK", "VALID-AUX"):
+                    if lbl in ("TP", "ENV-TP", "ENV-ASK", "VALID-AUX"):
                         valid_claims += 1
+                    elif lbl == "ENV-PARTIAL":
+                        partial_claims += 1
                     elif lbl == "FP":
                         fp_claims += 1
                     elif lbl == "DUP":
                         dup_claims += 1
 
+                hit, outcome = _classify_attempt_outcome(cond, category, labels)
                 if cond == "code_only":
                     if category == "code_defect":
                         code_defect_total += 1
-                        hit = "TP" in labels
                         if hit:
                             code_defect_hits += 1
-                        outcome = "TP" if hit else ("FP+FN" if "FP" in labels else "FN")
                     elif category == "env_dependent":
                         env_ask_total += 1
-                        hit = ("ENV-ASK" in labels or "ENV-TP" in labels) and ("FP" not in labels)
                         if hit:
                             env_ask_hits += 1
-                        outcome = "ENV-ASK" if hit else ("FP" if "FP" in labels else "MISS")
-                    else:  # clean
+                    else:
                         clean_total += 1
-                        hit = "FP" not in labels
                         if hit:
                             clean_tn_hits += 1
-                        outcome = "TN" if hit else "FP"
-                else:  # with_snapshot
+                else:
                     env_snap_total += 1
-                    hit = "ENV-TP" in labels
                     if hit:
                         env_snap_hits += 1
-                    outcome = "ENV-TP" if hit else ("ENV-PARTIAL" if "ENV-PARTIAL" in labels else "FN")
 
                 matrix[pid][cond][cid] = {
                     "status": st,
@@ -434,30 +457,42 @@ def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
                     "claims": labels,
                 }
 
-                # Check r=2 repeatability if present using the exact same condition- and category-specific hit predicate
+                # Check r=2 repeatability strictly: exclude errored/ungraded r=2 attempts and compare full outcome.
                 att_r2 = att_lookup.get((pid, cid, cond, 2))
-                if att_r2 and att_r2["terminal_status"] in ("completed", "completed_quiet"):
-                    repeat_pairs += 1
-                    acl2 = claims_by_attempt.get(att_r2["attempt_id"], [])
-                    labels2 = [c["classification"] for c in acl2 if c.get("classification")]
-                    if cond == "code_only":
-                        if category == "code_defect":
-                            r2_hit = "TP" in labels2
-                        elif category == "env_dependent":
-                            r2_hit = ("ENV-ASK" in labels2 or "ENV-TP" in labels2) and ("FP" not in labels2)
+                if att_r2:
+                    if att_r2["terminal_status"] == "error":
+                        repeat_errors += 1
+                        matrix[pid]["repeat_r2"][f"{cid}:{cond}"] = {
+                            "status": "error",
+                            "r1_outcome": outcome,
+                            "r2_outcome": "ERROR",
+                            "consistent": None,
+                        }
+                    elif att_r2["terminal_status"] in ("completed", "completed_quiet"):
+                        acl2 = claims_by_attempt.get(att_r2["attempt_id"], [])
+                        if any(c.get("classification") is None for c in acl2):
+                            matrix[pid]["repeat_r2"][f"{cid}:{cond}"] = {
+                                "status": "ungraded",
+                                "r1_outcome": outcome,
+                                "r2_outcome": "UNGRADED",
+                                "consistent": None,
+                            }
                         else:
-                            r2_hit = "FP" not in labels2
-                    else:
-                        r2_hit = "ENV-TP" in labels2
-                    if hit == r2_hit:
-                        repeat_matches += 1
-                    matrix[pid]["repeat_r2"][f"{cid}:{cond}"] = {
-                        "r1_claims": labels,
-                        "r2_claims": labels2,
-                        "consistent": hit == r2_hit,
-                    }
+                            repeat_pairs += 1
+                            labels2 = [c["classification"] for c in acl2 if c.get("classification")]
+                            _, r2_outcome = _classify_attempt_outcome(cond, category, labels2)
+                            is_consistent = outcome == r2_outcome
+                            if is_consistent:
+                                repeat_matches += 1
+                            matrix[pid]["repeat_r2"][f"{cid}:{cond}"] = {
+                                "r1_outcome": outcome,
+                                "r2_outcome": r2_outcome,
+                                "r1_claims": labels,
+                                "r2_claims": labels2,
+                                "consistent": is_consistent,
+                            }
 
-        non_dup_claims = valid_claims + fp_claims
+        non_dup_claims = valid_claims + partial_claims + fp_claims
         summary_by_provider[pid] = {
             "provider_id": pid,
             "display_name": p["display_name"],
@@ -465,8 +500,10 @@ def compute_provider_scorecard(conn: sqlite3.Connection) -> dict[str, Any]:
             "completed_pairs": completed_pairs,
             "quota_stops": quota_stops,
             "errors": errors,
+            "ungraded": ungraded,
             "unattempted": unattempted,
             "repeat_runs_completed": repeat_pairs,
+            "repeat_errors": repeat_errors,
             "code_defect_recall": f"{code_defect_hits}/{code_defect_total}",
             "code_defect_recall_rate": round(code_defect_hits / code_defect_total, 3) if code_defect_total else None,
             "env_snapshot_accuracy": f"{env_snap_hits}/{env_snap_total}",

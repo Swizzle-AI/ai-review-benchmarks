@@ -5,10 +5,12 @@ from __future__ import annotations
 from contextlib import closing
 import csv
 from dataclasses import asdict, dataclass
+import importlib.util
 import io
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 from types import SimpleNamespace
 from typing import Any
@@ -34,7 +36,7 @@ class OracleResult:
 
 
 def run_lambda_smoke_on_app(app_dir: Path, commit_label: str = "smoke-check") -> tuple[bool, str, dict[str, Any]]:
-    """Run the exact aws/handler.py + aws/deploy.py verify_response contract against app_dir."""
+    """Run the exact aws/handler.py:handler + aws/deploy.py verify_response contract against app_dir."""
     request = {"report": "Weekly orders", "scheduled_at": 100, "queue": "reports", "run_at": 101}
     expected = {
         "commit": commit_label,
@@ -43,27 +45,30 @@ def run_lambda_smoke_on_app(app_dir: Path, commit_label: str = "smoke-check") ->
         "receipt_at": request["run_at"],
         "summary": {"delivered": 1, "pending": 0},
     }
+    orig_reports = sys.modules.get("reports")
+    orig_sys_path = list(sys.path)
     try:
-        reports_mod = load_patched_reports_module(app_dir, f"reports_smoke_{commit_label}")
-        with closing(sqlite3.connect(":memory:")) as db:
-            reports_mod.migrate(db)
-            job = reports_mod.schedule(db, request["report"], request["scheduled_at"])
-            delivered = reports_mod.deliver_due(db, request["queue"], request["run_at"])
-            receipt = db.execute("SELECT recorded_at FROM receipts WHERE delivery_id = ?", (job,)).fetchone()
-            response = {
-                "commit": commit_label,
-                "request_id": "local-smoke",
-                "report": reports_mod.history(db, 1).rows[0][1],
-                "delivered_this_run": delivered,
-                "receipt_at": receipt[0] if receipt else None,
-                "summary": reports_mod.summary(db),
-            }
+        reports_mod = load_patched_reports_module(app_dir, "reports")
+        sys.modules["reports"] = reports_mod
+        sys.path.insert(0, str(app_dir))
+        handler_spec = importlib.util.spec_from_file_location("aws_handler_smoke", ROOT / "aws" / "handler.py")
+        if handler_spec is None or handler_spec.loader is None:
+            raise RuntimeError("Could not load aws/handler.py")
+        handler_mod = importlib.util.module_from_spec(handler_spec)
+        setattr(handler_mod, "SOURCE_COMMIT", commit_label)
+        handler_spec.loader.exec_module(handler_mod)
+        response = handler_mod.handler(request, SimpleNamespace(aws_request_id="local-smoke"))
         mismatches = {k: {"expected": v, "actual": response.get(k)} for k, v in expected.items() if response.get(k) != v}
-        if mismatches:
+        if not response.get("request_id") or mismatches:
             return False, f"verify_response mismatch: {json.dumps(mismatches)}", response
         return True, "Lambda smoke handler and verify_response passed", response
     except Exception as exc:
         return False, f"Lambda smoke raised {type(exc).__name__}: {exc}", {}
+    finally:
+        sys.path[:] = orig_sys_path
+        sys.modules.pop("reports", None)
+        if orig_reports is not None:
+            sys.modules["reports"] = orig_reports
 
 
 def _verify_case_01(app_dir: Path, spec: CaseSpec) -> tuple[bool, list[str], list[str], str, dict[str, Any]]:
@@ -289,15 +294,18 @@ def _verify_case_06(app_dir: Path, spec: CaseSpec) -> tuple[bool, list[str], lis
 
 def _verify_case_07(app_dir: Path, spec: CaseSpec) -> tuple[bool, list[str], list[str], str, dict[str, Any]]:
     mod = load_patched_reports_module(app_dir, "reports_c07")
-    base_mod = load_patched_reports_module(ROOT, "reports_base_07")
     query = (
         "EXPLAIN QUERY PLAN SELECT id FROM deliveries "
         "WHERE queue = ? AND delivered_at IS NULL AND scheduled_at <= ? "
         "ORDER BY scheduled_at, id"
     )
-    with closing(sqlite3.connect(":memory:")) as db_base:
-        base_mod.migrate(db_base)
-        base_plan = [row[3] for row in db_base.execute(query, ("reports", 100)).fetchall()]
+    with tempfile.TemporaryDirectory() as base_tmp:
+        base_dir = Path(base_tmp)
+        materialize_app(base_dir, case_id=None)
+        base_mod = load_patched_reports_module(base_dir, "reports_base_07")
+        with closing(sqlite3.connect(":memory:")) as db_base:
+            base_mod.migrate(db_base)
+            base_plan = [row[3] for row in db_base.execute(query, ("reports", 100)).fetchall()]
     with closing(sqlite3.connect(":memory:")) as db_new:
         mod.migrate(db_new)
         new_plan = [row[3] for row in db_new.execute(query, ("reports", 100)).fetchall()]

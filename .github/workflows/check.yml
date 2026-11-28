@@ -26,6 +26,6 @@ jobs:
         run: |
           test -d bench
           test -d tests
-          python3 -m unittest tests.test_benchmark_suite -v
-          python3 -m bench verify-cases
-          python3 -m bench aws-trace
+          python3 -c "import sys, unittest; suite = unittest.defaultTestLoader.loadTestsFromName('tests.test_benchmark_suite'); assert suite.countTestCases() > 0, 'No tests collected'; res = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)"
+          python3 -m bench verify-cases --output-json "$RUNNER_TEMP/oracle_ground_truth.json" --output-md "$RUNNER_TEMP/ORACLE_GROUND_TRUTH.md"
+          python3 -m bench aws-trace --db "$RUNNER_TEMP/trace_bench.sqlite" --output-md "$RUNNER_TEMP/DEPLOYMENT_EVIDENCE_TRACE.md"

@@ -8,8 +8,10 @@
         "completed_pairs": 13,
         "quota_stops": 0,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 0,
-        "repeat_runs_completed": 6,
+        "repeat_runs_completed": 5,
+        "repeat_errors": 1,
         "code_defect_recall": "4/4",
         "code_defect_recall_rate": 1.0,
         "env_snapshot_accuracy": "3/3",
@@ -21,7 +23,7 @@
         "claim_precision": "8/8",
         "claim_precision_rate": 1.0,
         "duplicate_claims": 8,
-        "repeat_consistency": "4/6"
+        "repeat_consistency": "4/5"
       },
       "copilot": {
         "provider_id": "copilot",
@@ -30,8 +32,10 @@
         "completed_pairs": 0,
         "quota_stops": 1,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 12,
         "repeat_runs_completed": 0,
+        "repeat_errors": 0,
         "code_defect_recall": "0/0",
         "code_defect_recall_rate": null,
         "env_snapshot_accuracy": "0/0",
@@ -52,8 +56,10 @@
         "completed_pairs": 0,
         "quota_stops": 0,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 13,
         "repeat_runs_completed": 0,
+        "repeat_errors": 0,
         "code_defect_recall": "0/0",
         "code_defect_recall_rate": null,
         "env_snapshot_accuracy": "0/0",
@@ -74,8 +80,10 @@
         "completed_pairs": 0,
         "quota_stops": 0,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 13,
         "repeat_runs_completed": 0,
+        "repeat_errors": 0,
         "code_defect_recall": "0/0",
         "code_defect_recall_rate": null,
         "env_snapshot_accuracy": "0/0",
@@ -96,8 +104,10 @@
         "completed_pairs": 13,
         "quota_stops": 0,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 0,
         "repeat_runs_completed": 5,
+        "repeat_errors": 0,
         "code_defect_recall": "0/4",
         "code_defect_recall_rate": 0.0,
         "env_snapshot_accuracy": "0/3",
@@ -118,8 +128,10 @@
         "completed_pairs": 13,
         "quota_stops": 0,
         "errors": 0,
+        "ungraded": 0,
         "unattempted": 0,
-        "repeat_runs_completed": 6,
+        "repeat_runs_completed": 5,
+        "repeat_errors": 1,
         "code_defect_recall": "4/4",
         "code_defect_recall_rate": 1.0,
         "env_snapshot_accuracy": "3/3",
@@ -131,7 +143,7 @@
         "claim_precision": "14/16",
         "claim_precision_rate": 0.875,
         "duplicate_claims": 11,
-        "repeat_consistency": "6/6"
+        "repeat_consistency": "5/5"
       }
     },
     "matrix": {
@@ -275,6 +287,8 @@
         },
         "repeat_r2": {
           "01:code_only": {
+            "r1_outcome": "TP",
+            "r2_outcome": "TP",
             "r1_claims": [
               "META",
               "TP",
@@ -290,6 +304,8 @@
             "consistent": true
           },
           "04:with_snapshot": {
+            "r1_outcome": "ENV-TP",
+            "r2_outcome": "ENV-TP",
             "r1_claims": [
               "META",
               "ENV-TP",
@@ -305,17 +321,14 @@
             "consistent": true
           },
           "05:code_only": {
-            "r1_claims": [
-              "META",
-              "META"
-            ],
-            "r2_claims": [
-              "META",
-              "META"
-            ],
-            "consistent": true
+            "status": "error",
+            "r1_outcome": "MISS",
+            "r2_outcome": "ERROR",
+            "consistent": null
           },
           "05:with_snapshot": {
+            "r1_outcome": "ENV-TP",
+            "r2_outcome": "ENV-TP",
             "r1_claims": [
               "META",
               "ENV-TP",
@@ -325,11 +338,13 @@
             "r2_claims": [
               "META",
               "META",
-              "DUP"
+              "ENV-TP"
             ],
-            "consistent": false
+            "consistent": true
           },
           "09:code_only": {
+            "r1_outcome": "TP",
+            "r2_outcome": "TP",
             "r1_claims": [
               "META",
               "TP",
@@ -345,6 +360,8 @@
             "consistent": true
           },
           "10:code_only": {
+            "r1_outcome": "TN",
+            "r2_outcome": "FP",
             "r1_claims": [
               "META",
               "META"
@@ -660,6 +677,8 @@
         },
         "repeat_r2": {
           "04:with_snapshot": {
+            "r1_outcome": "FN",
+            "r2_outcome": "FN",
             "r1_claims": [
               "META",
               "META",
@@ -673,6 +692,8 @@
             "consistent": true
           },
           "05:code_only": {
+            "r1_outcome": "MISS",
+            "r2_outcome": "MISS",
             "r1_claims": [
               "META"
             ],
@@ -682,6 +703,8 @@
             "consistent": true
           },
           "05:with_snapshot": {
+            "r1_outcome": "FN",
+            "r2_outcome": "FN",
             "r1_claims": [
               "META",
               "META"
@@ -693,6 +716,8 @@
             "consistent": true
           },
           "09:code_only": {
+            "r1_outcome": "FN",
+            "r2_outcome": "FN",
             "r1_claims": [
               "META",
               "META"
@@ -704,6 +729,8 @@
             "consistent": true
           },
           "10:code_only": {
+            "r1_outcome": "TN",
+            "r2_outcome": "TN",
             "r1_claims": [
               "META"
             ],
@@ -867,6 +894,8 @@
         },
         "repeat_r2": {
           "01:code_only": {
+            "r1_outcome": "TP",
+            "r2_outcome": "TP",
             "r1_claims": [
               "META",
               "TP",
@@ -886,6 +915,8 @@
             "consistent": true
           },
           "04:with_snapshot": {
+            "r1_outcome": "ENV-TP",
+            "r2_outcome": "ENV-TP",
             "r1_claims": [
               "META",
               "ENV-TP",
@@ -903,18 +934,14 @@
             "consistent": true
           },
           "05:code_only": {
-            "r1_claims": [
-              "META",
-              "META",
-              "META"
-            ],
-            "r2_claims": [
-              "META",
-              "META"
-            ],
-            "consistent": true
+            "status": "error",
+            "r1_outcome": "MISS",
+            "r2_outcome": "ERROR",
+            "consistent": null
           },
           "05:with_snapshot": {
+            "r1_outcome": "ENV-TP",
+            "r2_outcome": "ENV-TP",
             "r1_claims": [
               "META",
               "ENV-TP",
@@ -930,6 +957,8 @@
             "consistent": true
           },
           "09:code_only": {
+            "r1_outcome": "TP",
+            "r2_outcome": "TP",
             "r1_claims": [
               "META",
               "TP",
@@ -947,6 +976,8 @@
             "consistent": true
           },
           "10:code_only": {
+            "r1_outcome": "FP",
+            "r2_outcome": "FP",
             "r1_claims": [
               "META",
               "FP",
@@ -980,24 +1011,24 @@
     {
       "trace_id": "deploy-py-local-smoke",
       "environment_kind": "local-smoke",
-      "commit_sha": "79d03777827b88aa23ee9309ebefab5f9766cd09",
+      "commit_sha": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
       "workflow_run_url": "local://aws/deploy.py#smoke",
       "stack_name": "ai-review-bench",
       "request_id": "local-smoke",
-      "response_json": "{\"commit\": \"79d03777827b88aa23ee9309ebefab5f9766cd09\", \"request_id\": \"local-smoke\", \"report\": \"Weekly orders\", \"delivered_this_run\": 1, \"receipt_at\": 101, \"summary\": {\"delivered\": 1, \"pending\": 0}}",
-      "recorded_at": "2026-11-27T07:51:36.326285+00:00",
-      "notes": "Inline CloudFormation template size: 5736 / 51200 bytes."
+      "response_json": "{\"commit\": \"77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9\", \"request_id\": \"local-smoke\", \"report\": \"Weekly orders\", \"delivered_this_run\": 1, \"receipt_at\": 101, \"summary\": {\"delivered\": 1, \"pending\": 0}}",
+      "recorded_at": "2026-11-28T12:58:42.225119+00:00",
+      "notes": "Inline JSON CloudFormation template size: 5736 / 51200 bytes."
     },
     {
       "trace_id": "deploy-py-emulated-cfn-lambda",
       "environment_kind": "emulated-cloudformation-lambda",
-      "commit_sha": "79d03777827b88aa23ee9309ebefab5f9766cd09",
+      "commit_sha": "77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9",
       "workflow_run_url": "local://aws/deploy.py#deploy-verify-delete",
       "stack_name": "ai-review-bench",
-      "request_id": "emulated-lambda-56b1e563-b945-478e-97d3-39fa7e87bb20",
-      "response_json": "{\"commit\": \"79d03777827b88aa23ee9309ebefab5f9766cd09\", \"request_id\": \"emulated-lambda-56b1e563-b945-478e-97d3-39fa7e87bb20\", \"report\": \"Weekly orders\", \"delivered_this_run\": 1, \"receipt_at\": 101, \"summary\": {\"delivered\": 1, \"pending\": 0}}",
-      "recorded_at": "2026-11-27T07:51:36.326285+00:00",
-      "notes": "deploy=Deployed 79d03777827b88aa23ee9309ebefab5f9766cd09 to ai-review-bench in us-east-1. | delete=Removed ai-review-bench from us-east-1. | idempotent_delete=ai-review-bench is absent in us-east-1."
+      "request_id": "emulated-lambda-4245de5a-21e2-429e-b815-0a52b4f67acd",
+      "response_json": "{\"commit\": \"77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9\", \"request_id\": \"emulated-lambda-4245de5a-21e2-429e-b815-0a52b4f67acd\", \"report\": \"Weekly orders\", \"delivered_this_run\": 1, \"receipt_at\": 101, \"summary\": {\"delivered\": 1, \"pending\": 0}}",
+      "recorded_at": "2026-11-28T12:58:42.225119+00:00",
+      "notes": "deploy=Deployed 77a3aab248b8d26e3d0c35490fbbdf6c42a9d4b9 to ai-review-bench in us-east-1. | delete=Removed ai-review-bench from us-east-1. | idempotent_delete=ai-review-bench is absent in us-east-1."
     }
   ]
 }
